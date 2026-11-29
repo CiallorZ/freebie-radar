@@ -75,6 +75,39 @@ const CURL_OK = (() => {
 
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
 
+/**
+ * E7：响应体大小上限。堆上限只有 192MB，一个异常大的 feed（或被劫持的
+ * 响应）不能无限制读进内存；超限按“源异常”记一次失败，不入库、不重试。
+ */
+export const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+
+export class ResponseTooLargeError extends Error {
+  constructor(limit: number) {
+    super(`响应体超过 ${Math.round(limit / 1024 / 1024)}MB 上限`);
+    this.name = "ResponseTooLargeError";
+  }
+}
+
+/** 按上限流式读 body，超限立即停读并抛错，不把整块读进内存。 */
+export async function readLimitedBody(body: ReadableStream<Uint8Array> | null, limit: number): Promise<Buffer> {
+  if (!body) return Buffer.alloc(0);
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) throw new ResponseTooLargeError(limit);
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks);
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -94,12 +127,14 @@ function retryDelayMs(res: HttpResponse | null, attempt: number): number {
   return Math.min(2000 * 2 ** attempt, 10_000);
 }
 
-async function viaCurl(url: string, opts: FetchOptions, timeoutMs: number, proxy = ""): Promise<HttpResponse> {
+async function viaCurl(url: string, opts: FetchOptions, timeoutMs: number, proxy = "", maxBytes: number = MAX_RESPONSE_BYTES): Promise<HttpResponse> {
   const args = [
     "-sS",
     "--compressed",
     "--max-time",
     String(Math.max(1, Math.round(timeoutMs / 1000))),
+    "--max-filesize",
+    String(maxBytes),
     "-A",
     DEFAULT_UA,
     "-H",
@@ -124,6 +159,11 @@ async function viaCurl(url: string, opts: FetchOptions, timeoutMs: number, proxy
     child.stderr.on("data", (c: Buffer) => errs.push(c));
     child.on("error", reject);
     child.on("close", (code) => {
+      if (code === 63) {
+        // E7：curl --max-filesize 超限（CURLE_FILESIZE_EXCEEDED）
+        reject(new ResponseTooLargeError(maxBytes));
+        return;
+      }
       if (code !== 0) {
         reject(new Error("curl exit " + code + ": " + Buffer.concat(errs).toString("utf8").slice(0, 160)));
         return;
@@ -155,11 +195,12 @@ async function viaCurl(url: string, opts: FetchOptions, timeoutMs: number, proxy
 }
 
 
-export function createHttp(options: { proxy?: string; timeoutMs?: number; gapMs?: number; userAgent?: string } = {}): HttpClient {
+export function createHttp(options: { proxy?: string; timeoutMs?: number; gapMs?: number; userAgent?: string; maxResponseBytes?: number } = {}): HttpClient {
   const proxy = options.proxy ?? "";
   const timeoutMs = options.timeoutMs ?? config.fetchTimeoutMs;
   const gapMs = options.gapMs ?? config.minRequestGapMs;
   const ua = options.userAgent ?? DEFAULT_UA;
+  const maxBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES;
   let lastAt = 0;
 
   async function waitGap() {
@@ -187,6 +228,8 @@ export function createHttp(options: { proxy?: string; timeoutMs?: number; gapMs?
         lastRes = res; // 可重试状态：再试一次
       } catch (e) {
         lastErr = e;
+        // E7：响应超限不重试——再试一次还是超限，白白浪费一次传输
+        if (e instanceof ResponseTooLargeError) throw e;
         // 传输失败（超时/断连）：只有无 body 的 GET 才重试，避免 POST 重复提交
         if (method !== "GET" || opts.body) throw e;
         lastRes = null;
@@ -202,8 +245,10 @@ export function createHttp(options: { proxy?: string; timeoutMs?: number; gapMs?
   async function fetchOnce(url: string, opts: FetchOptions, timeout: number): Promise<HttpResponse> {
     if (CURL_OK) {
       try {
-        return await viaCurl(url, opts, timeout, proxy);
+        return await viaCurl(url, opts, timeout, proxy, maxBytes);
       } catch (e) {
+        // E7：curl 已判定超限就直接抛，不回退 fetch 再下一遍超限的 body
+        if (e instanceof ResponseTooLargeError) throw e;
         // E6：curl 失败不再静默吞掉，记一行再回退 fetch
         console.warn(`[http] curl 失败，回退 fetch：${url} ${(e as Error)?.message ?? e}`);
       }
@@ -232,7 +277,14 @@ export function createHttp(options: { proxy?: string; timeoutMs?: number; gapMs?
     }
     try {
       const res = await doFetch(url, init);
-      const bytes = Buffer.from(await res.arrayBuffer());
+      // E7：流式限长读 body，超限 abort 停传
+      let bytes: Buffer;
+      try {
+        bytes = await readLimitedBody(res.body, maxBytes);
+      } catch (e) {
+        ac.abort();
+        throw e;
+      }
       const contentType = res.headers.get("content-type") ?? "";
       return {
         status: res.status,
