@@ -52,6 +52,21 @@ function parseValidators(cursor: string | null): Record<string, FeedValidators> 
   }
 }
 
+
+/** E21：item 没有 pubDate/published/updated/dc:date 时，从链接里的 /YYYY/MM/DD/ 或 /YYYY-MM-DD/ 兜底发布日期（美团技术团队类 feed 的 item 只有 channel 级日期）。抠不到或日期不合法返回 ""，调用方再由 parseDate 判空。 */
+export function dateFromUrl(url: string): string {
+  const m = /\/(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?=[/?#._]|$)/.exec(url);
+  if (!m) return "";
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (y < 2000 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return "";
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return "";
+  if (dt.getTime() > Date.now() + 86_400_000) return "";
+  return dt.toISOString();
+}
+
 function asArray<T>(v: T | T[] | undefined): T[] {
   if (v === undefined || v === null) return [];
   return Array.isArray(v) ? v : [v];
@@ -242,7 +257,8 @@ export const rssCollector: Collector = {
           }
 
           const published =
-            textOf(it.pubDate) || textOf(it.published) || textOf(it.updated) || textOf(it["dc:date"]);
+            textOf(it.pubDate) || textOf(it.published) || textOf(it.updated) || textOf(it["dc:date"]) ||
+            dateFromUrl(link);
           const saleEnds = it.saleends ? parseDate(textOf(it.saleends)) : null;
           const fullPrice = textOf(it.fullPrice).trim();
 
