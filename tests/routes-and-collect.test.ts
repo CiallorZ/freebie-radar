@@ -1082,6 +1082,14 @@ test("数据源运维支持编辑名称/config/用途频道与删除自定义源
 });
 
 
+test("自定义 RSS 源拒绝非 http(s) 协议地址（H8）", async () => {
+  const { addCustomRssSource } = await import("../src/server/collectors/index.ts");
+  for (const bad of ["file:///etc/passwd", "ftp://example.com/feed.xml", "gopher://example.com/x", "//example.com/feed.xml"]) {
+    assert.throws(() => addCustomRssSource({ name: "坏地址", url: bad }), /http\(s\)/);
+  }
+});
+
+
 test("VPS Cookie 托管：支持 Header/JSON 解析、脱敏查询及触发 xhs-search 带代理采集", async () => {
   const { createServer } = await import("node:http");
   const { parseCookieInput } = await import("../src/server/cookie-store.ts");

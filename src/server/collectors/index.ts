@@ -188,7 +188,7 @@ export const SEEDS: SourceSeed[] = [
   { id: "rss-theverge", name: "The Verge · 科技前沿", kind: "rss", enabled: true, intervalSec: 3600, config: { kindHint: "info", categoryHint: "tech", feeds: [{ id: "theverge", url: "https://www.theverge.com/rss/index.xml", limit: 20, categoryHint: "tech" }] } },
   { id: "rss-ars", name: "Ars Technica · 科技深读", kind: "rss", enabled: true, intervalSec: 3600, config: { kindHint: "info", categoryHint: "tech", feeds: [{ id: "ars", url: "https://arstechnica.com/feed/", limit: 20, categoryHint: "tech" }] } },
   { id: "rss-gcores", name: "机核 Gcores", kind: "rss", enabled: true, intervalSec: 3600, config: { kindHint: "info", categoryHint: "game", feeds: [{ id: "gcores", url: "https://www.gcores.com/rss", limit: 20, categoryHint: "game" }] } },
-  { id: "rss-landiannews", name: "蓝点网", kind: "rss", enabled: true, intervalSec: 3600, config: { kindHint: "info", categoryHint: "tech", feeds: [{ id: "landiannews", url: "https://www.landiannews.com/feed/", limit: 20, categoryHint: "tech" }] } },
+  { id: "rss-landiannews", name: "蓝点网", kind: "rss", enabled: true, intervalSec: 3600, config: { kindHint: "info", categoryHint: "tech", feeds: [{ id: "landiannews", url: "https://www.landian.news/feed/", limit: 20, categoryHint: "tech" }] } },
   // === 重要新闻（央视新闻 / 中新网 / 国际权威中文媒体，直入「重要新闻」频道，严禁导购/社区源混入）===
   {
     id: "cctv-news",
@@ -261,6 +261,8 @@ export const SEEDS: SourceSeed[] = [
   { id: "rss-meituan-tech", name: "美团技术团队", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "info", categoryHint: "tech", feeds: [{ id: "meituan-tech", url: "https://tech.meituan.com/rss.xml", limit: 10, categoryHint: "tech" }] } },
   { id: "rss-williamlong", name: "月光博客", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "info", categoryHint: "tech", feeds: [{ id: "williamlong", url: "https://www.williamlong.info/rss.xml", limit: 10, categoryHint: "tech" }] } },
   { id: "rss-ftchinese", name: "FT中文网", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "news", categoryHint: "finance", feeds: [{ id: "ftchinese", url: "https://www.ftchinese.com/rss/feed", limit: 20, categoryHint: "finance" }] } },
+  { id: "rss-9to5google", name: "9to5Google", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "news", categoryHint: "tech", feeds: [{ id: "9to5google", url: "https://9to5google.com/feed/", limit: 20, categoryHint: "tech" }] } },
+  { id: "rss-tomshardware", name: "Tom's Hardware", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "news", categoryHint: "hardware", feeds: [{ id: "tomshardware", url: "https://www.tomshardware.com/feeds/all", limit: 20, categoryHint: "hardware" }] } },
   { id: "rss-hellogithub", name: "HelloGitHub 月刊", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "info", categoryHint: "opensource", feeds: [{ id: "hellogithub", url: "https://hellogithub.com/rss", limit: 10, categoryHint: "opensource" }] } },
   { id: "github-free-for-dev", name: "GitHub · free-for-dev", kind: "github-readme", enabled: true, config: { repos: [{ repo: "ripienaar/free-for-dev", limit: 60 }] } },
   { id: "github-public-apis", name: "GitHub · 免费公开 API", kind: "github-readme", enabled: true, config: { repos: [{ repo: "public-apis/public-apis", limit: 40 }] } },
@@ -526,6 +528,11 @@ export function ensureSources(seeds: SourceSeed[] = SEEDS): void {
       "rss-chinanews-world",
       JSON.stringify({ feeds: [{ id: "chinanews-world", url: "https://www.chinanews.com.cn/rss/world.xml", limit: 20 }] }),
       JSON.stringify(SEEDS.find((s) => s.id === "rss-chinanews-world")?.config ?? {}),
+    ],
+    [
+      "rss-landiannews",
+      JSON.stringify({ kindHint: "info", categoryHint: "tech", feeds: [{ id: "landiannews", url: "https://www.landiannews.com/feed/", limit: 20, categoryHint: "tech" }] }),
+      JSON.stringify(SEEDS.find((s) => s.id === "rss-landiannews")?.config ?? {}),
     ],
     [
       "tg-freegames",
@@ -995,6 +1002,9 @@ export function addCustomRssSource(input: {
   fixedCategory?: string;
 }): string {
   const cleanUrl = input.url.trim();
+  if (!/^https?:\/\//i.test(cleanUrl)) {
+    throw new Error("仅支持 http(s) 协议的 RSS 地址");
+  }
   const slug = (input.id || input.name).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 32);
   const id = slug.startsWith("rss-") ? slug : "rss-" + (slug || Date.now());
   const feedId = id.replace(/^rss-/, "");
