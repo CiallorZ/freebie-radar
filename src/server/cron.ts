@@ -11,6 +11,15 @@ export function matchCron(expr: string, date: Date, utc = false): boolean {
     ? [date.getUTCMinutes(), date.getUTCHours(), date.getUTCDate(), date.getUTCMonth() + 1, date.getUTCDay()]
     : [date.getMinutes(), date.getHours(), date.getDate(), date.getMonth() + 1, date.getDay()];
   const ranges: [number, number][] = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 6]];
+  const fieldOk = (i: number) => matchField(parts[i]!, get[i]!, ranges[i]![0], ranges[i]![1]);
+  // H6：标准 cron 里日（第 3 段）与周（第 5 段）是 OR——任一满足即触发；
+  // 只有一边受限时另一边说了算，两边都是 * 时每天都触发。之前是 AND，
+  // 写  想每周一会变成每月 1 号且是周一。
+  const domRestricted = parts[2] !== "*";
+  const dowRestricted = parts[4] !== "*";
+  if (domRestricted && dowRestricted) {
+    return fieldOk(0) && fieldOk(1) && fieldOk(3) && (fieldOk(2) || fieldOk(4));
+  }
   return parts.every((part, i) => matchField(part, get[i]!, ranges[i]![0], ranges[i]![1]));
 }
 

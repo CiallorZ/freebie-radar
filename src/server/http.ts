@@ -244,13 +244,17 @@ export function createHttp(options: { proxy?: string; timeoutMs?: number; gapMs?
    */
   async function fetchOnce(url: string, opts: FetchOptions, timeout: number): Promise<HttpResponse> {
     if (CURL_OK) {
+      const startedAt = Date.now();
       try {
         return await viaCurl(url, opts, timeout, proxy, maxBytes);
       } catch (e) {
         // E7：curl 已判定超限就直接抛，不回退 fetch 再下一遍超限的 body
         if (e instanceof ResponseTooLargeError) throw e;
+        // 上游 v1.3.0：curl 已经跑满超时就不再回退 fetch —— 否则同一个慢源要白等两倍超时。
+        // 只有"快速失败"（TLS 指纹、curl 不可用）才值得换 fetch 再试一次。
+        if (Date.now() - startedAt >= timeout * 0.8) throw e;
         // E6：curl 失败不再静默吞掉，记一行再回退 fetch
-        console.warn(`[http] curl 失败，回退 fetch：${url} ${(e as Error)?.message ?? e}`);
+        console.warn("[http] curl 失败，回退 fetch：" + url + " " + ((e as Error)?.message ?? e));
       }
     }
 
