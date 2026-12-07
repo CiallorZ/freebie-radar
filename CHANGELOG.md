@@ -1,6 +1,27 @@
 # 变更记录
 
 
+## 2026-12-06 · v1.4.0
+
+### 新增：LLM 情报额度变更流（`rss-llm-intel`），以及页面级 URL 源的唯一条目
+
+- 订阅 `free-llm-intel` 的变更流（官方定价页/限速文档当天改了什么），补静态目录源
+  （`models.dev`、`openrouter-free`）在全量同步间隔内看不到变化的盲区
+- `RawItem.urlKeySuffix` + `FeedSpec.uniqueByExternalId`：这类源的多条变更共用同一个
+  页面地址（只有锚点不同，而 `normalizeUrl` 会剥掉 hash），不开这个会被
+  `UNIQUE(url_key)` 去重到只剩 1 条。开关只影响 `url_key`，`url` 保持可点
+- 该源默认 `kindHint: info`：它报的是「额度变了」而不是「有个东西能领」，
+  真该算福利的由 AI 审核升回 freebie
+
+### 修复：缩水通告被判成真福利（`REVOKED_FREE` 词表）
+
+- 「免费档不再含 X」「免费额度缩水/收紧」这类反向变化漏检：名词表缺「档」，
+  动词表缺「不再含/缩水/减少/下调/削减/收紧」，于是被判成「完全免费」并加分进 freebie
+- 同时补上「停用/关停」与「免费层配额 X」的写法
+- 实测该源 14 条：修复前 `freebie 4（含一条缩水通告 71 分）/ deal 7 / info 2 / opensource 1`，
+  修复后 `info 14`，真福利频道命中 0
+
+
 ## 2026-12-05 · v1.3.2
 
 ### 修复：FlareSolverr session 空闲超时太短，linux.do 采集永远在冷启动
