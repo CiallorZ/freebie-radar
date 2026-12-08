@@ -18,6 +18,7 @@ import { getRetention, runCleanup } from "./retention.ts";
 import { ensureSources } from "./collectors/index.ts";
 import { releaseFlareSession } from "./flaresolverr.ts";
 import { pushUserDaily, startUserPushScheduler } from "./user-push.ts";
+import { blocklistBackfillNeedsAwait, ensureBlockedItemsBackfill } from "./enrich/blocked-store.ts";
 import { purgeExpiredSessions } from "./auth.ts";
 import { getBuildInfo } from "./updater.ts";
 import { registerSecurity } from "./security.ts";
@@ -30,7 +31,17 @@ ensureSources();
 refreshTitleAliasMap();
 const rerouted = reconcileFixedSourceCategories();
 if (rerouted) console.log(`[sources] 固定分类已重整 ${rerouted} 条历史资源（未触发 AI 或推送）`);
-// 上次进程意外退出可能遗留 status='running' 的记录，启动时收口
+// 正则屏蔽命中结果回填：只在「规则指纹变了 / 老库第一次启动」时跑一次（分批，不长时间持锁）。
+// 有一条路径必须等：老库刚迁上来（blocked_items 刚建）时表是空的，这几秒里正则规则会把所有条目放行——
+// 「期间列表沿用表里旧集合」这个理由只在已有集合时成立。所以空表 + 有正则规则时先 await 再 listen；
+// 其余情况（集合还在，只是指纹变了）照旧后台跑完即可，正常启动不额外等。
+const blocklistAwaitAtBoot = blocklistBackfillNeedsAwait();
+const blocklistBackfill = ensureBlockedItemsBackfill()
+  .then((result) => {
+    if (result) console.log(`[blocklist] 回填正则命中 ${result.blocked}/${result.scanned} 条，用时 ${result.tookMs}ms`);
+  })
+  .catch((err) => console.error("[blocklist] 回填失败，沿用旧集合:", err instanceof Error ? err.message : String(err)));
+if (blocklistAwaitAtBoot) await blocklistBackfill;
 run(
   "UPDATE runs SET status = 'failed', finished_at = ?, error = COALESCE(error, '进程重启中断') WHERE status = 'running'",
   new Date().toISOString(),

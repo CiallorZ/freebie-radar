@@ -327,6 +327,9 @@ export function registerAuthRoutes(app: Hono): void {
       adminLocked: id.adminLocked,
       isAdmin: id.isAdmin,
       user: id.user,
+      // 公开站对游客隐藏的分类：前端据此说明「这个频道对未登录访客是空的」。
+      // 不是秘密——游客观察空列表即可推断，管理面板也需要它来提示站长。
+      guestHiddenCategories: id.siteMode === "public" ? config.guestHiddenCategories : [],
       onboarding: getOnboarding(),
       features: { rss: true, userPush: true, personalRegex: false },
     });
@@ -628,17 +631,17 @@ export function purgeExpiredSessions(): number {
 export function loadUserStates(
   userId: number,
   itemIds: readonly number[],
-): Map<number, { hidden: boolean; starred: boolean; read: boolean }> {
-  const out = new Map<number, { hidden: boolean; starred: boolean; read: boolean }>();
+): Map<number, { hidden: boolean; starred: boolean; liked: boolean; read: boolean }> {
+  const out = new Map<number, { hidden: boolean; starred: boolean; liked: boolean; read: boolean }>();
   if (!userId || !itemIds.length) return out;
   const ph = itemIds.map(() => "?").join(",");
-  const rows = all<{ item_id: number; hidden: number; starred: number; read_at: string | null }>(
-    `SELECT item_id, hidden, starred, read_at FROM user_item_states WHERE user_id = ? AND item_id IN (${ph})`,
+  const rows = all<{ item_id: number; hidden: number; starred: number; liked: number; read_at: string | null }>(
+    `SELECT item_id, hidden, starred, liked, read_at FROM user_item_states WHERE user_id = ? AND item_id IN (${ph})`,
     userId,
     ...itemIds,
   );
   for (const r of rows) {
-    out.set(r.item_id, { hidden: r.hidden === 1, starred: r.starred === 1, read: Boolean(r.read_at) });
+    out.set(r.item_id, { hidden: r.hidden === 1, starred: r.starred === 1, liked: r.liked === 1, read: Boolean(r.read_at) });
   }
   return out;
 }

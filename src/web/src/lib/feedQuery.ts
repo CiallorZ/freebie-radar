@@ -1,6 +1,6 @@
 import { applyChannelQuery } from "../../../shared/channel-query.ts";
-import { categoriesForPreset, isCategory, isContentKind, isObtainMode } from "../../../shared/taxonomy.ts";
-
+import { isCategory, isContentKind, isObtainMode } from "../../../shared/taxonomy.ts";
+import { DEFAULT_CHANNELS, FIXED_VIEW_KEYS, categoriesForPreset, visibleChannels, type ChannelConfig, type ChannelLoadStatus } from "../../../shared/channels.ts";
 export type FeedState = {
   preset: string;
   search: string;
@@ -20,21 +20,36 @@ export const DEFAULT_FEED_STATE: FeedState = {
   preset: "verified", search: "", source: "", categories: [], lang: "all", sort: "newest",
   range: "auto", priceCap: "auto", minScore: "all", obtain: "auto", kindFilter: "auto", unreadOnly: false,
 };
-const PRESETS = new Set(["verified", "offline", "pan", "deal", "opensource", "news", "info", "codes", "urgent", "starred", "hidden", "review", "all"]);
+// 频道白名单不再手写：由 visibleChannels(channels) + FIXED_VIEW_KEYS 拼出，见 readFeedState。
 const FIELDS = { preset: "preset", search: "q", source: "source", lang: "filterLang", sort: "sort", range: "range", priceCap: "price", minScore: "score", obtain: "obtain", kindFilter: "kind" } as const;
 const DAYS: Record<string, number> = { "1d": 1, "3d": 3, "7d": 7, "30d": 30 };
 const pick = (value: string | null, allowed: readonly string[], fallback: string) => value && allowed.includes(value) ? value : fallback;
 
-/** Interface language (`lang`) is intentionally distinct from title language (`filterLang`). */
-export function readFeedState(search: string): FeedState {
+/**
+ * 频道白名单来自运行时频道配置：隐藏的频道 UI 不提供（`?preset=free` 仍回落第一个可见频道，
+ * 与改动前一致），但服务端/RSS 直接传该 key 仍然可用。
+ *
+ * `resolveUnknownPreset: false` 给首屏用：频道配置还没回来时，未知 preset 不能被回落成第一个
+ * 可见频道——回落值会写进 state 与地址栏，刷新后自定义频道就永久丢了。
+ */
+export function readFeedState(
+  search: string,
+  channels: ChannelConfig[] = DEFAULT_CHANNELS,
+  options: { resolveUnknownPreset?: boolean } = {},
+): FeedState {
   const p = new URLSearchParams(search);
-  const preset = pick(p.get("preset"), [...PRESETS], "verified");
-  const allowed = new Set(categoriesForPreset(preset));
+  const visible = visibleChannels(channels);
+  const fallback = visible[0]?.key ?? "verified";
+  const requested = p.get("preset");
+  const knownPreset = requested !== null && [...visible.map((ch) => ch.key), ...FIXED_VIEW_KEYS].includes(requested);
+  const preset = requested !== null && (knownPreset || options.resolveUnknownPreset === false) ? requested : fallback;
   const kind = p.get("kind"), obtain = p.get("obtain");
   return {
     ...DEFAULT_FEED_STATE, preset,
     search: (p.get("q") ?? "").slice(0, 300), source: (p.get("source") ?? "").slice(0, 200),
-    categories: [...new Set((p.get("category") ?? "").split(",").filter((v) => isCategory(v) && allowed.has(v)))],
+    // 只丢真正非法的值（拼错、非分类 key）；合法分类即使不在当前频道的收录集合里也保留，交给服务端
+    // 按「交集为空 = 命中 0 条」处理——静默删掉会把「这个筛选在该频道没有结果」显示成「没筛选」。
+    categories: [...new Set((p.get("category") ?? "").split(",").filter((v) => isCategory(v)))],
     lang: pick(p.get("filterLang"), ["all", "zh", "en"], "all") as FeedState["lang"],
     sort: pick(p.get("sort"), ["newest", "score", "oldest", "expiring", "price_asc"], "newest"),
     range: pick(p.get("range"), ["auto", "all", "1d", "3d", "7d", "30d"], "auto"),
@@ -52,7 +67,9 @@ export function writeFeedSearch(search: string, state: FeedState): string {
   for (const [field, key] of Object.entries(FIELDS) as [keyof typeof FIELDS, string][]) {
     p.delete(key);
     const value = state[field];
-    if (value !== DEFAULT_FEED_STATE[field]) p.set(key, value);
+    // preset 永远写进地址栏：省略的语义是「第一个可见频道」，而频道顺序/可见性会在站点设置里变，
+    // 一旦被省略，链接在配置变化后就指向了别的频道（S2：切一次 tab 就丢 preset 就是从这里来的）。
+    if (field === "preset" || value !== DEFAULT_FEED_STATE[field]) p.set(key, value);
   }
   p.delete("category"); p.delete("unread");
   if (state.categories.length) p.set("category", state.categories.join(","));
@@ -61,7 +78,7 @@ export function writeFeedSearch(search: string, state: FeedState): string {
   return result ? "?" + result : "";
 }
 
-export function buildFeedQuery(state: FeedState, now = Date.now()): string {
+export function buildFeedQuery(state: FeedState, now = Date.now(), channels: ChannelConfig[] = DEFAULT_CHANNELS): string {
   const q: Record<string, string | undefined> = { preset: state.preset, sort: state.sort, limit: "100" };
   if (state.search.trim()) q.search = state.search.trim();
   if (state.source) q.source = state.source;
@@ -76,7 +93,106 @@ export function buildFeedQuery(state: FeedState, now = Date.now()): string {
   if (state.range !== "auto") q.maxAgeDays = state.range === "all" ? "all" : String(DAYS[state.range] ?? 14);
   const days = DAYS[state.range];
   if (days) q.since = new Date(now - days * 86_400_000).toISOString();
-  return new URLSearchParams(Object.entries(applyChannelQuery(q)).filter((entry): entry is [string, string] => entry[1] !== undefined)).toString();
+  return new URLSearchParams(Object.entries(applyChannelQuery(q, channels)).filter((entry): entry is [string, string] => entry[1] !== undefined)).toString();
+}
+/**
+ * 首屏取数的门槛：
+ * - `loading`：配置还没回来，一个请求都不发（未校正的 preset 交给服务端会让列表退化成全站流，
+ *   改过分类的频道还会因为客户端旧默认值误判成空）。
+ * - `ready`：必须地址栏也按运行时频道重读过了（`synced`），否则取的是校正前的状态。
+ * - `error`：配置拿不到时不做全站假死——退到「固定视图」继续能看（见 `requestPreset`），
+ *   但绝不冒用出厂频道，也不写地址栏。
+ */
+export function feedStateReady(status: ChannelLoadStatus, synced: boolean): boolean {
+  return status === "error" || (status === "ready" && synced);
+}
+
+/**
+ * 请求用的 preset。配置加载失败时，非固定视图（频道）一律降到「全部收录」：
+ * 固定视图不依赖频道配置，而频道没有运行时配置就只能靠出厂默认值硬猜——那是冒用。
+ * 地址栏里的原 preset 保持不动，配置恢复后重新校验。
+ */
+export function requestPreset(status: ChannelLoadStatus, preset: string): string {
+  if (status !== "error") return preset;
+  return (FIXED_VIEW_KEYS as readonly string[]).includes(preset) ? preset : "all";
+}
+
+/** 频道 tab 的白名单：配置加载失败时为空（不冒用出厂频道），只留固定视图。 */
+export function tabChannels(status: ChannelLoadStatus, channels: ChannelConfig[]): ChannelConfig[] {
+  return status === "error" ? [] : channels;
+}
+
+/** 地址栏重读的触发条件：配置 ready 且还没按它同步过。每次重新取配置都会把 `synced` 清掉，
+ *  所以「409 → 重载 → 新配置到达」这条慢路径一定会在取数前重读并归一化 URL（S3）。 */
+export function shouldResyncUrl(status: ChannelLoadStatus, synced: boolean): boolean {
+  return status === "ready" && !synced;
+}
+
+/**
+ * 切 preset 时要改的筛选。
+ * 用户主动点 tab（`keep === false`）：顺手复位那些「跟着频道走」的默认值，并丢掉该频道收不到的分类。
+ * 自动回落（当前频道被删/隐藏，`keep === true`）：只改 preset，其它筛选原样保留（S4）。
+ */
+export function filtersAfterPresetSwitch(state: FeedState, nextPreset: string, channels: ChannelConfig[] = DEFAULT_CHANNELS, keep = false): Partial<FeedState> {
+  if (keep) return { preset: nextPreset };
+  const allowed = new Set(categoriesForPreset(nextPreset, channels));
+  return {
+    preset: nextPreset,
+    kindFilter: "auto",
+    obtain: "auto",
+    priceCap: "auto",
+    categories: state.categories.filter((key) => allowed.has(key)),
+  };
+}
+
+/** 保存频道配置后当前 preset 是否还在；不在（频道被删）就回落到第一个可见频道。 */
+export function presetAfterSave(preset: string, channels: ChannelConfig[]): string {
+  const visible = visibleChannels(channels);
+  const allowed = new Set<string>([...visible.map((ch) => ch.key), ...FIXED_VIEW_KEYS]);
+  return allowed.has(preset) ? preset : visible[0]?.key ?? "all";
+}
+
+/**
+ * 频道配置到达后的 preset 归一化（首屏、返回键回放、409 重载、失败重试都走这条）。
+ * - 地址栏显式给了 preset，或用户在配置到达前手动点过频道 → 只校验它是否还存在（被删就落到第一个可见频道）；
+ * - 首页（地址栏没有 preset、也没手动选过）→ 按**运行时**顺序取第一个可见频道，
+ *   而不是静态的 `verified`：站点设置把「实物福利」拖到第一位后，首页就应该落在它上面。
+ * 未识别的 key 一律不原样留着——它发给服务端只会被当成「未知 preset」退化成全站流。
+ */
+export function resyncPreset(current: string, requestedFromUrl: string | null, channels: ChannelConfig[], pickedDuringLoad = false): string {
+  if (requestedFromUrl !== null || pickedDuringLoad) return presetAfterSave(current, channels);
+  return visibleChannels(channels)[0]?.key ?? "all";
+}
+
+/**
+ * 列表请求地址：门槛没到返回 null（useApi 拿 null 不发请求）。
+ * `query` 必须是 memo 化（或固定锚点）的 `buildFeedQuery` 结果——不要在这里现算，否则 `since`
+ * 每次渲染都不一样，请求串持续变化会让 useApi 反复重发（S5）。
+ */
+export function feedItemsUrl(ready: boolean, query: string, extra = ""): string | null {
+  return ready ? `/api/items?${query}${extra}` : null;
+}
+
+/**
+ * 个性化排序只在「按分数」视图生效：newest/oldest/expiring/price_asc 下不请求 personal=1，
+ * 顺序与改动前逐条一致。服务端还会按有效 sort 再判一次，这里只是不发出误导性请求。
+ */
+export function personalizeQueryFlag(sort: string, enabled: boolean, loggedIn: boolean): string {
+  return enabled && loggedIn && sort === "score" ? "&personal=1" : "";
+}
+
+/**
+ * 筛选条里那几项「继承自频道」的默认标签（形态 / 方式 / 时间）。按**实际请求口径**算：
+ * 配置加载失败时会降级成「全部收录」，此时不能继续显示原频道的「真福利 / 7天内」，否则用户会
+ * 以为这就是他选的频道（S1）。
+ */
+export function inheritedFilterLabels(preset: string): { kind: string; obtain: string; range: string } {
+  return {
+    // 形态选项原本按频道给名字（真福利/好价/开源/要闻/资讯），降级成固定视图时落到「全部」
+    kind: preset === "verified" ? "真福利" : preset === "deal" ? "好价" : preset === "opensource" ? "开源" : preset === "news" ? "要闻" : preset === "info" ? "资讯" : "全部",
+    obtain: preset === "verified" ? "白嫖+条件" : "不限",
+    range: preset === "verified" ? "7天内" : "不限",
+  };
 }
 
 export function buildStatsQuery(query: string): string {

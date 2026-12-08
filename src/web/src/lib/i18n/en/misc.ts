@@ -117,4 +117,11 @@ export const EN_MISC: Record<string, string> = {
   "展开全文": "Show full text",
   "欢迎来到资源雷达": "Welcome to Resource Radar",
   "资源雷达把社区、游戏平台、软件限免站、GitHub、Reddit、Bluesky、Telegram 与自定义 RSS 的信息聚合到一起，\n先过规则初筛与统一屏蔽词，再由 AI 语义定级分流，最后按你的规则推送到 Telegram。\n\n· 不登录也能浏览全部公开内容，「不想看 / 收藏 / 已读」只存在你自己的浏览器里，不会影响别人。\n· 用 LINUX DO 登录后可跨设备同步个人偏好，还能绑定自己的 Telegram Bot，按个人规则收推送。\n· 每条资源都带原始链接，兑换码与截止时间请自行核对，本站只做聚合与筛选，不对第三方活动的有效性负责。": "Resource Radar pulls together feeds from communities, game platforms, software giveaway sites, GitHub, Reddit, Bluesky, Telegram and custom RSS.\nA rule pre-filter and one unified blocklist run first, then AI grades and routes every item, and finally your own rules push it to Telegram.\n\n· All public content is browsable without logging in; “hide / star / read” lives only in your own browser and never affects anyone else.\n· Signing in with LINUX DO syncs preferences across devices and lets you bind your own Telegram bot with personal push rules.\n· Every item keeps its original link — verify codes and expiry dates yourself; this site only aggregates and filters and is not responsible for third-party offers.",
+  // 历史遗留：示例文案 / 占位符 / 语言名（i18n:check 要求源码里的中文都有词条）
+  "简体中文": "Simplified Chinese",
+  "年付": "Yearly",
+  "全美航班停飞4小时，普通旅客当天实际遇到了什么": "US flights grounded for 4 hours: what passengers actually went through",
+  "https://raw.githubusercontent.com/<你>/<仓库>/main/sources.json": "https://raw.githubusercontent.com/<you>/<repo>/main/sources.json",
+  "公开订阅（{channel}）": "Public feed ({channel})",
+  "固定按该频道输出，不受当前筛选影响": "Fixed to that channel, unaffected by the current filters",
 };

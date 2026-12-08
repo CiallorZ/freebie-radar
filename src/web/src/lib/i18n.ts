@@ -22,6 +22,7 @@ import { EN_OPS } from "./i18n/en/ops.ts";
 import { EN_AI } from "./i18n/en/ai.ts";
 import { EN_USERPUSH } from "./i18n/en/userpush.ts";
 import { EN_EXTERNAL } from "./i18n/en/external.ts";
+import { EN_CHANNELS } from "./i18n/en/channels.ts";
 import { EN_ADMIN } from "./i18n/en/admin.ts";
 import { EN_MISC } from "./i18n/en/misc.ts";
 
@@ -46,6 +47,7 @@ const EN: Record<string, string> = {
   ...EN_AI,
   ...EN_USERPUSH,
   ...EN_EXTERNAL,
+  ...EN_CHANNELS,
 };
 
 function isLang(value: unknown): value is Lang {
@@ -121,7 +123,7 @@ export function t(zh: string, params?: Record<string, string | number>): string 
     const dev = (import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV;
     if (dev && !warned.has(zh)) {
       warned.add(zh);
-      console.warn("[i18n] 缺少英文词条:", zh);
+      console.warn("[i18n] missing English entry:", zh);
     }
     return interpolate(zh, params);
   }

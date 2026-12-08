@@ -201,6 +201,8 @@ export const EN_OPS: Record<string, string> = {
   "手动关闭": "Manually dismissed",
   "推送日志": "Push logs",
   "每日精选": "Daily digest",
+  "运行记录": "Run history",
+  "外部检索缓存": "External search cache",
   "每天自动清理过期数据": "Auto-clean expired items every day",
   "预演清理量": "Preview cleanup",
   "立即清理": "Clean up now",

@@ -26,7 +26,7 @@ admin.radar.example.com -> Access/VPN -> 管理接口
 源站 8788              -> 只允许回环/指定反代访问
 ```
 
-在 `.env` 设置 `ADMIN_HOSTS=admin.radar.example.com`。公开反代不要暴露管理写路径。旧接口包括 `/api/ai*`、`/api/push*`、数据源写操作、全局规则/订阅、清理和 `/api/admin/*`，不是仅保护 `/api/admin` 即可。
+在 `.env` 设置 `ADMIN_HOSTS=admin.radar.example.com`。公开反代不要暴露管理写路径。旧接口包括 `/api/ai*`、`/api/push*`、数据源写操作、全局规则/订阅、频道配置（`/api/channels*`）、清理和 `/api/admin/*`，不是仅保护 `/api/admin` 即可。
 
 Docker 默认 `BIND_ADDRESS=127.0.0.1`；宿主机 Caddy/Nginx 可继续反代 `127.0.0.1:8788`。反代若也是容器，建议同一私有网络访问 `radar:8788`，移除宿主机端口发布，不要为了连接方便改成公网暴露。
 

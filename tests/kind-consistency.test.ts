@@ -130,3 +130,18 @@ test("AI 是基准：规则不因语义偏好推翻已判结论，只修硬矛�
   // 未审（aiKeep 为 null）不视为 AI 结论，走规则兜底
   assert.notEqual(resolveKind("freebie", null, form("某条目的旧 kind")), "freebie");
 });
+
+test("疑问句不只在句尾：句中带「吗，」也算讨论", () => {
+  // 真实样本：「xiaomi3个月的gemini pro死绝了吗，卡网都没货了」
+  assert.equal(resolveKind("freebie", true, form("xiaomi3个月的gemini pro死绝了吗，卡网都没货了", { category: "ai" })), "info");
+  // 只有疑问、没有任何可领对象 → 资讯（原 stash 这里写的是「这个免费额度还能用吗？」，但
+  // 「免费额度」本身是可领对象，pipeline 会照旧按福利处理，故换成没有可领对象的样本）
+  assert.equal(resolveKind("freebie", true, form("这个套餐还能续吗？卡网都没货了", { category: "ai" })), "info");
+  // 有明确领取动作时，疑问句式不改变它是福利
+  assert.equal(resolveKind("freebie", true, form("还能免费领取吗，试试这个兑换码")), "freebie");
+  // 有可领对象（「免费额度」）同理：疑问句式不改变形态，这条锁住「正则放宽后不吞掉福利」
+  assert.equal(resolveKind("freebie", true, form("这个免费额度还能用吗？", { category: "ai" })), "freebie");
+  // 结尾裸问号也算提问，但同样只在没有可领对象时才落 info
+  assert.equal(resolveKind("freebie", true, form("这家 vps 还有货？", { category: "ai" })), "info");
+  assert.equal(resolveKind("freebie", true, form("Epic 喜加一？", { category: "game" })), "freebie");
+});

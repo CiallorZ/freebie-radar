@@ -1,30 +1,42 @@
-import { channelExcluded } from "./taxonomy.ts";
+import { DEFAULT_CHANNELS, FIXED_VIEW_DEFAULTS, categoriesForPreset, channelByKey, channelQueryDefaults, isFactoryChannel, type ChannelConfig } from "./channels.ts";
 
-/** Shared by API, exports and RSS. Explicit selectors can narrow a channel, never evade its exclusions. */
-export function applyChannelQuery(input: Record<string, string | undefined>): Record<string, string | undefined> {
+/**
+ * 显式 category 与频道生效分类没有交集时的占位值：让查询命中 0 条。
+ * 既不能退回频道默认集合（那会显示用户没要的内容），也不能干脆不加筛选（退化成整站流）。
+ * 分类词表全是小写字母，这个值不可能与真实分类重名。
+ */
+export const NO_CATEGORY_MATCH = "__none__";
+
+/**
+ * Shared by API, exports and RSS. Explicit selectors can narrow a channel, never evade its exclusions.
+ *
+ * 频道默认值不在这里手写：由 `shared/channels.ts` 的 `channelQueryDefaults` 从频道的分类集合推导，
+ * 所以站点设置里改过分类/新建的频道，网页、导出与 RSS 会一起换口径。
+ */
+export function applyChannelQuery(
+  input: Record<string, string | undefined>,
+  channels: ChannelConfig[] = DEFAULT_CHANNELS,
+): Record<string, string | undefined> {
   const q = { ...input };
-  const defaults: Record<string, Record<string, string>> = {
-    verified: { unexpired: "1", aiOnly: "1", kind: "freebie", obtain: "free,conditional", maxAgeDays: "7" },
-    // 网盘频道按分类收，形态只该是福利/好价/资讯；opensource 与 news 混进来时
-    // 会出现「开源项目」标签挂在网盘频道里（2026-11-24 修过一批），news 同理。
-    pan: { unexpired: "1", hideRejected: "1", category: "pan,course", kind: "freebie,deal,info" },
-    offline: { unexpired: "1", hideRejected: "1", category: "offline" },
-    deal: { unexpired: "1", hideRejected: "1", kind: "deal" },
-    opensource: { hideRejected: "1", kind: "opensource" },
-    news: { hideRejected: "1", kind: "news" },
-    info: { hideRejected: "1", kind: "info" },
-    codes: { unexpired: "1", hasCodes: "1" },
-    urgent: { expiring: "1" },
-    starred: { starred: "1" },
-    hidden: { status: "ignored" },
-    // 待复核：AI 说是福利但没有任何可领取证据的条目，公开站按 status='active' 自动隐藏
-    review: { status: "review" },
-    all: { hideRejected: "1" },
-  };
-  for (const [key, value] of Object.entries(defaults[q.preset ?? ""] ?? {})) {
+  // 空/纯空白的 category= 按「没传」处理：否则它会以「已定义」的身份挡住频道默认分类
+  // （下面的默认值只在 undefined 时才填），于是显式空值反而放宽成「不过滤」，AI 频道混进 cloud。
+  if (q.category !== undefined && q.category.split(",").every((part) => !part.trim())) delete q.category;
+  const preset = q.preset ?? "";
+  const channel = channelByKey(channels, preset);
+  const defaults = channel ? channelQueryDefaults(channel) : (FIXED_VIEW_DEFAULTS[preset] ?? {});
+  for (const [key, value] of Object.entries(defaults)) {
     if (q[key] === undefined) q[key] = value;
   }
-  const excluded = [...new Set([...channelExcluded(q.preset ?? ""), ...(q.excludeCategory ?? "").split(",").filter(Boolean)])];
+  const excluded = [...new Set([...(channel?.exclude ?? []), ...(q.excludeCategory ?? "").split(",").filter(Boolean)])];
+
+  // 自建频道或改过分类的频道：显式 category 只能收窄，不能越过 `categories − exclude`。
+  // 旧 RSS/导出链接里带的是改分类之前的分类集合，交集为空时命中 0 条，而不是退化成整站流。
+  // 出厂且没动分类的频道保持旧行为（显式筛选可越界），不改变历史链接的结果。
+  if (channel && !isFactoryChannel(channel) && q.category) {
+    const allowed = new Set(categoriesForPreset(preset, channels));
+    const kept = [...new Set(q.category.split(",").map((s) => s.trim()).filter((key) => allowed.has(key)))];
+    q.category = kept.length ? kept.join(",") : NO_CATEGORY_MATCH;
+  }
   if (excluded.length) q.excludeCategory = excluded.join(",");
   return q;
 }

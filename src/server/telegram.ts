@@ -16,6 +16,30 @@ export type TelegramTarget = {
 };
 
 /**
+ * Telegram API 明确回了非 2xx：带上 HTTP 状态码，调用方才能区分「永久失败」与「可重试」。
+ *
+ * 4xx（400 文本超限 / 401 token 失效 / 403 bot 被踢出群 / 404 chat 不存在）重试多少次都一样，
+ * 属于配置问题；429 是限流、5xx 是对方抖动，都该重试。没有状态码的错误（fetch 抛网络错、
+ * AbortSignal 超时）同样算可重试。message 保持原来的 `Telegram HTTP <code> <body>` 文案不变，
+ * 已有日志/测试的匹配规则不受影响。
+ */
+export class TelegramHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "TelegramHttpError";
+    this.status = status;
+  }
+}
+
+/** 这个错误值重试还有没有意义：4xx 里除了 429（限流）都算永久失败。 */
+export function isPermanentTelegramError(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null)?.status;
+  if (typeof status !== "number") return false;
+  return status >= 400 && status < 500 && status !== 429;
+}
+
+/**
  * 统一发送入口：全局 Bot 与个人 Bot 共用一套实现，
  * 区别只在 token / chat_id 从哪来（config 还是 user_push_configs 解密出来的）。
  */
@@ -43,7 +67,7 @@ export async function sendTelegramWith(target: TelegramTarget, text: string): Pr
     doFetch = client.fetch;
   }
   const res = await doFetch(url, init);
-  if (!res.ok) throw new Error("Telegram HTTP " + res.status + " " + (await res.text()).slice(0, 150));
+  if (!res.ok) throw new TelegramHttpError(res.status, "Telegram HTTP " + res.status + " " + (await res.text()).slice(0, 150));
 }
 
 export async function sendTelegram(text: string): Promise<void> {

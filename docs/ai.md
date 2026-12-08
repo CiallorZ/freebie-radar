@@ -26,14 +26,59 @@
   - 支持从「我的收藏（正样本）」与「已关闭/忽略（负样本）」自动采样，让 AI 越用越懂你的口味；
 - **历史库补审与零 Token 重整**：调整规则或提示词后可一键选择 `pending`（仅未审）、`recent`（最近条目重审）或 `rejected`（复核误杀条目），也可直接点击 **「重整分类 (0 Token)」** 零成本重跑规则与证据校验。
 
-## 协议类型：Chat Completions 与 Responses
+## 协议类型：Chat Completions、Responses 与 Anthropic Messages
 
-内置两套 OpenAI 协议，审核、语义去重、连通测试三处共用同一个客户端（`src/server/enrich/ai-client.ts`），不会出现「审核能用、测试报错」的错位：
+内置三套协议。审核、语义去重与连通测试共用 `src/server/enrich/ai-client.ts`，不会出现「审核能用、测试报错」的错位；模型探测是另一个出站出口（`src/server/enrich/model-catalog.ts`，带自己的地址校验）：
 
 - **默认（Chat Completions）**：`POST {baseUrl}/chat/completions`，携带 `temperature: 0`，兼容绝大多数中转站。
 - **Responses**：`POST {baseUrl}/responses`，`instructions` 传系统提示词、`input` 传批量 JSON；不传 `temperature`（给不支持采样参数的模型留活路），只取 `output[].content[]` 里 `type=output_text` 的文本，跳过推理与工具输出；`status` 不是 `completed` 直接判失败，不会把半截结果当审核结论。
+- **Anthropic Messages**：`POST {baseUrl}/v1/messages`，系统提示词走顶层 `system`（不是 `messages` 里的角色），`max_tokens` 按模型档案里的「最大输出」填、缺省 4096；鉴权同时发 `x-api-key` 与 `Authorization: Bearer`（官方主推后者，中转站多数只认前者），并带 `anthropic-version`。只取 `content[]` 里 `type=text` 的块，跳过 thinking、redacted_thinking 与工具调用；`stop_reason` 为 `max_tokens`、`refusal`、`model_context_window_exceeded` 时直接判失败。基础地址带不带 `/v1` 都可以，服务端会归一。
 
-配置方式二选一：网页「AI 引擎 → 协议类型」下拉（热生效），或首次部署时用 `AI_PROTOCOL=response` 初始化。**基础地址只填到 `/v1`**，不要自己拼 `/chat/completions` 或 `/responses`。
+配置方式二选一：网页「AI 引擎 → 协议类型」下拉（热生效），或首次部署时用 `AI_PROTOCOL` 初始化（`response` / `anthropic`）。**基础地址只填到 `/v1`**，不要自己拼 `/chat/completions`、`/responses` 或 `/messages`。
+
+## 模型档案与「获取可用模型」
+
+「模型名」右侧的 **获取可用模型** 会拿表单当前的基础地址、协议与密钥去问端点的列表接口，回复里的容量与能力直接填进模型档案；列表读不出来时手填模型名即可，功能完全等价：
+
+| 协议 | 列表接口 | 鉴权 |
+| --- | --- | --- |
+| Chat Completions / Responses | `GET {baseUrl}/models` | `Authorization: Bearer` |
+| Anthropic Messages | `GET {baseUrl 去尾斜杠后补 /v1}/models` | `x-api-key` + `Authorization: Bearer` + `anthropic-version` |
+
+Anthropic 协议的列表接口若返回 404（DeepSeek 这类兼容层只在服务根暴露 `/models`），会自动回落到 `{服务根}/models` 再试一次；回落地址同样先过一遍地址校验，请求头与主请求一致（`x-api-key` + `Authorization` + `anthropic-version`）。探测会一并读取端点自报的能力：`input_modalities` / `capabilities.image_input`（视觉）与 `effort.supported_levels`（思考档位），所以点选模型后这些字段通常不用再手填。列表条数封顶 500 条，且在读取循环里就停下，不会先把几万条展开再截断。
+
+**探测与连通测试**的安全口径（与 `webhook` 出站一致；审核/去重请求走的是**已保存**的端点，不在这一层重复校验——它是管理员自己配置的出站目标，和 `webhook` 地址同级）：
+
+- **不跟随重定向**：跨域跳转会把 `x-api-key` 一起带到第三方，遇到 3xx 直接报错，让你填最终地址；
+- **默认禁止本机/内网/保留地址**：域名会解析一次再判，自建站需要打内网时设 `WEBHOOK_ALLOW_PRIVATE=1`；
+- **解析与连接用同一个 IP**：校验拿到的地址会钉进 socket 的 `lookup`，不做「校验时解析一次、连接时再解析一次」，因此 DNS rebinding 也绕不过去（与 `webhook` 的钉地址手法一致）；
+- **已保存的密钥只在主机相同时才带上**：换一个 `baseUrl` 做探测或连通测试，都不会把库里的 Key 连带发出去。
+
+> 审核与语义去重用的是**已保存**的 baseUrl 与密钥，属于管理员显式配置的出站目标（同 `webhook`），不在这套「可随意填地址的探测接口」校验范围内。所以自建站请务必设置 `ADMIN_TOKEN`：没有它时管理接口对所有人开放，任何访客都能改 `baseUrl` 并触发审核请求。
+
+档案字段与用途：
+
+| 字段 | 用途 |
+| --- | --- |
+| 上下文窗口 | 界面展示；不参与请求 |
+| 最大输出 token 数 | Anthropic 的 `max_tokens`（必填，缺省 4096）；Responses 的 `max_output_tokens` 与 Chat Completions 的 `max_tokens` **只在你填了值时才传**——这两套协议都不要求该字段，无条件发会让拒收 `max_tokens` 的模型（o 系列/gpt-5）或未实现它的网关出错 |
+| 输入类型（文本 / 图片） | 标注模型能力；审核只发文本 |
+| 思考强度 | 声明的档位逐个映射到各协议的线上写法 |
+| Anthropic 思考配置代际 | 只在 Anthropic 协议下出现，决定 `thinking` 发哪种形状 |
+
+不选档位（「按端点默认」）时请求不带任何思考参数，由端点决定模型是否思考；所选档位若不在档案里，同样不发。`off` 在 Responses 上发 `reasoning: {effort: "none"}`，Chat Completions 没有通用的关闭写法因此不发。容量字段接受 `256K` / `1M` 这类十进制简写。
+
+Anthropic 的 `thinking` 在不同代模型上要求不同，发错一代就是 400，所以档案里单独声明：
+
+| 代际 | 请求形状 | 适用 |
+| --- | --- | --- |
+| `adaptive` | `thinking: {type:"adaptive"}` + `output_config: {effort}` | Claude 4.6+ / 5.x，力度走 `output_config.effort` |
+| `budget` | `thinking: {type:"enabled", budget_tokens}` | Claude 4.5 系列；档位值填数字则用它，填非数字（如 `high`）按 `max_tokens` 折半，结果夹在 `[1024, max_tokens-1]`；`max_tokens` ≤ 1024 时两者无法同时满足，此时不发 thinking |
+| `none`（默认） | 不发 `thinking` | 5.5+ 关闭思考的唯一写法，也是什么都不确定时的安全选择 |
+
+`off` 档位在 `adaptive`/`budget` 上发 `thinking: {type:"disabled"}`；在 `none` 上靠省略字段关闭。`thinking` 对象本身没有 `effort` 字段，档位名塞进去会被当作未知字段拒收。
+
+档位行留空会被 `normalizeModelProfile` 直接丢弃（`off` 除外），所以「留空」等于该档位不存在、完全不发 thinking，而不是按 `max_tokens` 折半。
 
 ## 云端提示词（可选）
 

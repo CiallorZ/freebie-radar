@@ -21,12 +21,13 @@ import {
   CATEGORY_DESC,
   CATEGORY_GROUPS,
   CATEGORY_LABEL,
-  CHANNELS,
+  categoriesForPreset,
   KIND_LABEL,
   KIND_ORDER,
   OBTAIN_LABEL,
   OBTAIN_ORDER,
   categoryLabel,
+  type ChannelConfig,
 } from "../lib/sources.ts";
 import { t } from "../lib/i18n.ts";
 import type {
@@ -188,6 +189,7 @@ export function PushPanel({
   preview,
   logs,
   sources,
+  channels,
   onSave,
   onPreview,
   onFlush,
@@ -197,6 +199,8 @@ export function PushPanel({
   preview: PushPreview | null;
   logs: PushLogItem[];
   sources: Source[];
+  /** 运行时频道（站点设置里可改），「套用频道」按 categories − exclude 取生效分类 */
+  channels: ChannelConfig[];
   onSave: (patch: Partial<PushSettings>) => Promise<void>;
   onPreview: () => Promise<void>;
   onFlush: () => Promise<void>;
@@ -303,6 +307,24 @@ export function PushPanel({
                   {stats?.failures ?? 0}
                 </span>
                 <span className="text-ink-500">{t("推送失败")}</span>
+              </div>
+            )}
+            {/* 「已放弃」与「永久失败」必须显示：这两个数以前没有任何出口，
+                配置性错误（bot 被踢 / 文本超限）导致整批发不出去时，面板上只剩 「推送失败」而不见条目。 */}
+            {(stats?.givenUp ?? 0) > 0 && (
+              <div title={t("连续重试 {n} 次仍未成功，已停止重试，行仍留在 push_pending 里", { n: 8 })}>
+                <span className="block font-mono text-[18px] font-semibold tabular-nums text-alert">
+                  {stats?.givenUp ?? 0}
+                </span>
+                <span className="text-ink-500">{t("已放弃重试")}</span>
+              </div>
+            )}
+            {(stats?.permanentlyFailed ?? 0) > 0 && (
+              <div title={t("Telegram 返回 4xx（bot 被踢 / chat_id 错误 / 正文超长），重试无意义，已标永久失败")}>
+                <span className="block font-mono text-[18px] font-semibold tabular-nums text-alert">
+                  {stats?.permanentlyFailed ?? 0}
+                </span>
+                <span className="text-ink-500">{t("永久失败")}</span>
               </div>
             )}
           </div>
@@ -698,15 +720,20 @@ export function PushPanel({
                 <span className="text-[13px] font-medium text-ink-900">{t("只推哪些分类（不勾选表示全部分类都推）")}</span>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-[12px] text-ink-500">{t("套用主页频道：")}</span>
-                  {CHANNELS.map((ch) => {
+                  {channels.map((ch) => {
+                    // 刻意对齐主页口径：套用 = categoriesForPreset —— 也就是 categories − exclude，
+                    // 不是 ch.categories。所以「真福利」从 17 项收窄到 15 项（去掉 lottery/opensource），
+                    // 按钮文字也跟着用 tab 上的「开源项目」「黑五/好价」。已保存的推送分类不会被改写，
+                    // 只有点这个按钮才会换成新集合（影响已记入 CHANGELOG）。
+                    const applied = categoriesForPreset(ch.key, channels);
                     const same =
-                      s.categories.length === ch.categories.length &&
-                      ch.categories.every((c) => s.categories.includes(c));
+                      s.categories.length === applied.length &&
+                      applied.every((c) => s.categories.includes(c));
                     return (
                       <button
                         key={ch.key}
                         type="button"
-                        onClick={() => save({ categories: [...ch.categories] })}
+                        onClick={() => save({ categories: applied })}
                         className={
                           "rounded border px-2 py-0.5 text-[12px] transition-colors " +
                           (same
@@ -1166,11 +1193,11 @@ export function PushPanel({
                                 <span className="text-[11px] text-ink-500">{t("允许分类（不选表示全部分类）")}</span>
                                 <div className="flex flex-wrap items-center gap-1">
                                   <span className="text-[11px] text-ink-400">{t("套用频道：")}</span>
-                                  {CHANNELS.map((ch) => (
+                                  {channels.map((ch) => (
                                     <button
                                       key={ch.key}
                                       type="button"
-                                      onClick={() => setRouteDraft({ ...routeDraft, categories: [...ch.categories] })}
+                                      onClick={() => setRouteDraft({ ...routeDraft, categories: categoriesForPreset(ch.key, channels) })}
                                       className="rounded border border-ink-200 bg-surface px-1.5 py-0.5 text-[11px] text-ink-600 hover:border-brand-border hover:text-accent"
                                     >
                                       {t(ch.label)}

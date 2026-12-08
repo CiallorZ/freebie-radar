@@ -2,7 +2,7 @@ import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { Hono } from "hono";
 import { applyChannelQuery } from "../src/shared/channel-query.ts";
-import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedPolicyLabels, readFeedState, writeFeedSearch, type FeedState } from "../src/web/src/lib/feedQuery.ts";
+import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedPolicyLabels, personalizeQueryFlag, readFeedState, writeFeedSearch, type FeedState } from "../src/web/src/lib/feedQuery.ts";
 import { configurationBase, configurationScope, readTab, readWorkspaceScope, tabUrl } from "../src/web/src/lib/navigation.ts";
 
 const state = (patch: Partial<FeedState> = {}): FeedState => ({ ...DEFAULT_FEED_STATE, categories: [], ...patch });
@@ -50,7 +50,9 @@ test("URL round trip restores every visible feed filter without changing UI lang
 
 test("unknown URL values cannot create blank selectors or evade channel categories", () => {
   const parsed = readFeedState("?preset=unknown&kind=bogus&obtain=bogus&range=forever&price=-1&score=900&sort=magic&filterLang=ja&category=pan,ai,ai,bogus");
-  assert.deepEqual(parsed, state({ categories: ["ai"] }));
+  // pan 在真福利频道里被排除，但它是合法分类：保留下来交给服务端按排除/交集处理（命中 0 条），
+  // 而不是在前端悄悄删掉、把「这个筛选没结果」显示成「没筛选」；只有非法值 bogus 被丢弃。
+  assert.deepEqual(parsed, state({ categories: ["pan", "ai"] }));
 });
 
 test("explicit selectors and time windows override defaults, not channel exclusions", () => {
@@ -101,3 +103,12 @@ for (const [range, expected] of [["auto", ["ui-recent"]], ["30d", ["ui-recent", 
     assert.deepEqual(body.items.map((item) => item.external_id).sort(), [...expected].sort());
   });
 }
+
+test("personal flag is only requested in the score sort", () => {
+  assert.equal(personalizeQueryFlag("score", true, true), "&personal=1");
+  assert.equal(personalizeQueryFlag("score", false, true), "");
+  assert.equal(personalizeQueryFlag("score", true, false), "");
+  for (const sort of ["newest", "oldest", "expiring", "price_asc"]) {
+    assert.equal(personalizeQueryFlag(sort, true, true), "", `${sort} 视图不应请求个性化`);
+  }
+});

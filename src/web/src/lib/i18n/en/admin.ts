@@ -75,11 +75,15 @@ export const EN_ADMIN: Record<string, string> = {
   "检查历史分类": "Audit past classifications",
   " · 已扫描 {scanned} 条，{rerouted} 条分类待修正": " · scanned {scanned}, {rerouted} to fix",
   " · 载入中": " · loading",
-  "检查最近最多 6000 条有效资源；修正分类并重算分数，不调用付费 AI、不触发推送、不改变收藏和隐藏状态。新规则无法保证零误判，请先查看样本。":
-    "Scans up to 6000 recent active items; fixes categories and recomputes scores without calling paid AI, sending push, or touching starred and hidden state. New rules are not guaranteed to be error free, so check the samples first.",
+  "分批扫描全部有效资源；修正分类并重算分数，不调用付费 AI、不触发推送、不改变收藏和隐藏状态。新规则无法保证零误判，请先查看样本。":
+    "Scans all active items in batches; fixes categories and recomputes scores without calling paid AI, sending push, or touching starred and hidden state. New rules are not guaranteed to be error free, so check the samples first.",
   "重新检查": "Scan again",
-  "按当前分类规则修正最近 6000 条资源？不会调用 AI 或推送。":
-    "Fix the latest 6000 items with the current classification rules? No AI call and no push.",
+  "按当前分类规则修正全部有效资源？不会调用 AI 或推送。":
+    "Fix all active items with the current classification rules? No AI call and no push.",
+  " · 尚未审计": " · not audited yet",
+  " · 审计中，已扫描 {n} 条": " · auditing, {n} scanned",
+  " · 快照已过期（约 {hours} 小时前）": " · snapshot expired (about {hours}h old)",
+  "审计中…": "Auditing…",
   "已修正 {rerouted} 条分类，重算 {updated} 条分数": "Fixed {rerouted} classifications, recomputed {updated} scores",
   "修正历史误分（0 Token）": "Fix past misclassifications (0 tokens)",
   "试算标题与误判反例（不调用 AI）": "Try a title and false-positive cases (no AI call)",

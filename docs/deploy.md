@@ -82,7 +82,7 @@ docker compose --profile cf up -d --build
 | `TELEGRAM_CHAT_ID` | 留空 | 接收推送的个人/群组 Chat ID |
 | `TELEGRAM_PROXY` | 留空 | 仅用于 Telegram 推送的代理 |
 | `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | 留空 | 首次启动默认 AI 参数，之后推荐在网页「AI 引擎」修改 |
-| `AI_PROTOCOL` | 留空 | 留空沿用 Chat Completions（`/chat/completions`）；填 `response` 使用 Responses（`/responses`）。基础地址保留 `/v1`，不含具体接口路径 |
+| `AI_PROTOCOL` | 留空 | 留空沿用 Chat Completions（`/chat/completions`）；`response` 用 Responses（`/responses`）；`anthropic` 用 Anthropic Messages（`/messages`）。基础地址保留 `/v1`，不含具体接口路径 |
 | `PROMPT_URL` / `PROMPT_EXTRA_URL` | 留空 | 云端提示词地址（system / extra），改口径不用发版，见 [AI 语义审核](ai.md#云端提示词) |
 | `PROMPT_SYNC_MINUTES` | `0` | 云端提示词轮询间隔（分钟），`0` 只在启动时同步一次 |
 | `INGEST_TOKEN` | 留空（禁止写入） | 给 `scripts/pw-collect.mjs` 或油猴脚本回传数据的 Bearer Token |
@@ -109,6 +109,8 @@ docker compose --profile cf up -d --build
 所以自部署只要不填 OAuth 凭据，什么都不用改；想跑公开站就填 OAuth 并设 `SITE_MODE=public`。**不需要分别设置登录开关和分类可见性** —— `GUEST_HIDDEN_CATEGORIES` 只在 `public` 模式下生效，`selfhost` 下自动忽略。
 
 公开站若想连网盘/网课分类也公开（自行承担版权合规责任），设 `GUEST_HIDDEN_CATEGORIES=`（空值）即可。
+
+这条限制覆盖**所有未登录可取的公开通道**：网页列表与统计、`/api/export`、`/rss.xml`（`/api/rss`）、`/api/digests/:date`、`/api/items/:id`、`/api/items/:id/related`、`/api/hot`。隐藏分类的条目在详情里直接 404、在「其它来源报道」里返回空列表（避免按 id 枚举把内容整份拉走），其它分类的详情照旧返回正文；热点报告把隐藏分类在查询层剔除，并且缓存键带上这组分类，不会把游客的过滤结果发给登录用户。日报/周报的正文与热词在**生成期**就按这个口径生成，不靠响应时过滤。登录用户的个人 token 源按账号口径，不受这条限制——见 [公开站：登录与个人隔离](accounts.md) 第 6 节。
 
 ### 镜像标签
 
@@ -157,14 +159,37 @@ git pull origin main
 docker compose up -d --build
 ```
 
+## 推送语义：at-least-once
+
+推送队列（`push_pending` + `push_pending_claims`）是 **at-least-once**，不是恰好一次：
+
+- 发送成功后，删待发行、删认领、写 `items.pushed_at` 在**同一个事务**里完成，崩溃窗口只有「HTTP 请求返回 → 事务提交」这一瞬；
+- 如果进程正好在这个窗口里被杀掉，认领行不会被清理，**5 分钟租期**后同一条会被重新认领并再发一次；
+- 数据库与推送是两个系统，没有跨系统事务，所以「零重复」做不到；宁可重复一条，也不要静默丢一条。
+- 一次 flush 的正文超过 Telegram 4096 上限时会**按条目边界切成多段**依次发送，每段单独落库：某段失败只把该段的条目留在队列，已成功段落的条目不会再发；
+- 失败分两类：网络 / 5xx / 429 计入 `attempts`（8 次后放弃，`push_pending.last_error` 保留），4xx（400 正文超限、401 token 失效、403 bot 被踢、404 chat 不存在）属于配置问题，**一次都不重试**，标记落在 `push_permanent_failures`，两类都在推送面板上计数；
+- 个人投递（`user_push_deliveries`）同样先认领再发送：`status='queued'` 用条件 UPDATE 改成 `sending`（`changes === 1` 才算拿到），发送成功写 `sent`、失败回 `queued`（可重试）或 `failed`（永久），崩溃留下的 `sending` 超过 5 分钟租期会复位成 `queued`（认领时间在 `user_push_delivery_claims`）。
+
+要消除重复只能靠下游幂等（例如按 `item.id` 去重）。排查重复推送时先看 `push_pending_claims.claimed_by` 与 `push_log`，再确认是否发生过重启。
+## 公开站的日报与周报
+
+- 日报/周报正文在**生成时**固化到 `digests.payload.text`；公开站（`SITE_MODE=public`）对未登录游客返回的
+  是**按游客可见条目重写**的版本：隐藏分类（`GUEST_HIDDEN_CATEGORIES`，默认网盘/网课）的标题不会出现在正文里。
+- 周报的区间与热词都取**存档**值（`payload.range` / `payload.hotWords`），不会在响应时刻重算。
+- **游客版不出热词段**：热词是聚合结果，存档里只有词本身、没有出处条目，无法可靠地按可见性逐词过滤；
+  与其冒险泄露某个隐藏条目的标题词，不如整段省略。登录用户与自建站仍看到完整的热词行。
 ## 登录态站点接入（知乎 / 小红书 / 小黑盒）
 
 这三类站点要求浏览器会话与前端动态签名，采用 **零 Cookie 上传** 方案：
 
 1. 在你自己的桌面电脑或带图形界面的环境运行回环助手：
    ```bash
-   SERVER_URL=https://your-radar-domain.com INGEST_TOKEN=your_token node scripts/pw-collect.mjs serve
+   HELPER_HOST=0.0.0.0 SERVER_URL=https://your-radar-domain.com INGEST_TOKEN=your_token node scripts/pw-collect.mjs serve
    ```
+   - **不要在雷达容器里跑**：运行时镜像只 `COPY` 了 `dist`、`src/server`、`src/shared`，既没有 `scripts/pw-collect.mjs` 也没有 Playwright（它是 devDependency），在容器里执行只会 `MODULE_NOT_FOUND`（issue #17 就是这么踩的）。请在自己的机器、仓库目录里跑。
+   - 助手监听 **18789**（`HELPER_PORT` 可覆盖），不是 18790；`8788` 只是雷达网页本体。
+   - 在后台「数据源运维 → Cookie 托管」填 `http://<那台机器的 IP>:18789`（只有同机才用 `127.0.0.1`），并确保打开雷达的浏览器能直连这个端口。
+   - **跨机访问必须显式设 `HELPER_HOST=0.0.0.0`**（默认只监听 `127.0.0.1`，别的机器连不上），并放行那台机器的防火墙 / 云安全组的 18789 端口。
 2. 打开雷达网页「数据源运维」，点击对应源的 **「扫码登录」** 按钮：会跳往本地 `http://127.0.0.1:18789/login` 弹窗扫码；登录成功后自动采集一轮公开帖子推入 `/api/ingest`，**立即关闭浏览器释放全部内存并跳回雷达页面**。
 3. 不想安装 Node / Playwright 的用户，也可在「数据源运维 → 登录态接入」中一键复制 **Tampermonkey 油猴脚本**，直接在日常浏览器里触发回传。
 

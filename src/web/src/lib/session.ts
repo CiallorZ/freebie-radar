@@ -33,6 +33,8 @@ export type Bootstrap = {
   adminLocked: boolean;
   isAdmin: boolean;
   user: SessionUser | null;
+  /** 公开站对未登录访客隐藏的分类（面板据此说明「这个频道对游客是空的」） */
+  guestHiddenCategories?: string[];
   onboarding: Onboarding;
   features: { rss: boolean; userPush: boolean };
 };

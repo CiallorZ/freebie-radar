@@ -12,6 +12,7 @@ import {
   ShieldAlert,
   Sparkles,
   Star,
+  ThumbsUp,
   X,
 } from "lucide-react";
 import { KIND_LABEL, OBTAIN_HINT, OBTAIN_LABEL, categoryLabelForKind, expiresLabel, extractBlockCandidates, timeAgo } from "../lib/sources.ts";
@@ -175,6 +176,7 @@ export function CompactRow({
   expanded,
   onCopyCode,
   showSummary = false,
+  canLike = false,
 }: {
   item: Item;
   sourceName: (id: string) => string;
@@ -187,6 +189,8 @@ export function CompactRow({
   onToggleRelated?: (id: number) => void;
   expanded?: boolean;
   showSummary?: boolean;
+  /** 公开站登录用户才有点赞；访客与自建站不显示 */
+  canLike?: boolean;
 }) {
   const exp = expiresLabel(item.expires_at);
   const codes = Array.isArray(item.codes) ? item.codes : [];
@@ -314,6 +318,17 @@ export function CompactRow({
         </div>
         <div className="row-actions ml-auto flex shrink-0 items-center gap-0.5 sm:ml-1">
           <span className="flex items-center gap-0.5 sm:opacity-0 sm:transition-opacity sm:group-hover:opacity-100 sm:focus-within:opacity-100">
+          {canLike && (
+            <button
+              type="button"
+              aria-pressed={item.liked}
+              onClick={() => onPatch(item.id, { liked: !item.liked })}
+              className={"rounded-md p-2 transition-colors sm:p-1.5 " + (item.liked ? "text-accent" : "text-ink-400 hover:bg-ink-100 hover:text-ink-800")}
+              title={item.liked ? t("取消赞") : t("点赞")}
+            >
+              <ThumbsUp size={14} fill={item.liked ? "currentColor" : "none"} />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onQuickBlock(item)}
@@ -393,6 +408,7 @@ export function ItemCard({
   onToggleRelated,
   expanded,
   relatedItems,
+  canLike = false,
 }: {
   item: Item;
   sourceName: (id: string) => string;
@@ -403,6 +419,8 @@ export function ItemCard({
   onToggleRelated?: (id: number) => void;
   expanded?: boolean;
   relatedItems?: (Item & { sourceName?: string })[];
+  /** 公开站登录用户才有点赞；访客与自建站不显示 */
+  canLike?: boolean;
 }) {
   const exp = expiresLabel(item.expires_at);
   const codes = Array.isArray(item.codes) ? item.codes : [];
@@ -546,6 +564,20 @@ export function ItemCard({
             >
               <ArrowUpRight size={14} />
             </a>
+            {canLike && (
+              <button
+                type="button"
+                aria-pressed={item.liked}
+                onClick={() => onPatch(item.id, { liked: !item.liked })}
+                className={
+                  "rounded-md p-1.5 hover:bg-ink-100 " +
+                  (item.liked ? "text-accent" : "text-ink-400 hover:text-ink-800")
+                }
+                title={item.liked ? t("取消赞") : t("点赞")}
+              >
+                <ThumbsUp size={14} fill={item.liked ? "currentColor" : "none"} />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onPatch(item.id, { starred: !item.starred })}
@@ -622,6 +654,7 @@ export function ItemDetailDrawer({
   error = null,
   onRetry,
   onClassificationSave,
+  canLike = false,
 }: {
   item: Item;
   sourceName: (id: string) => string;
@@ -637,6 +670,8 @@ export function ItemDetailDrawer({
   error?: string | null;
   onRetry?: () => void;
   onClassificationSave?: (id: number, patch: ClassificationPatch) => Promise<void>;
+  /** 公开站登录用户才有点赞；访客与自建站不显示 */
+  canLike?: boolean;
 }) {
   const exp = expiresLabel(item.expires_at);
   const codes = Array.isArray(item.codes) ? item.codes : [];
@@ -850,6 +885,21 @@ export function ItemDetailDrawer({
           >
             {item.kind === "news" || item.kind === "info" ? t("查看原文详情") : t("打开原帖领取")} <ArrowUpRight size={14} />
           </a>
+          {canLike && (
+            <button
+              type="button"
+              aria-pressed={item.liked}
+              onClick={() => onPatch(item.id, { liked: !item.liked })}
+              className={
+                "inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border px-3 py-2.5 text-[13px] transition-colors sm:grow-0 sm:basis-auto sm:py-2 " +
+                (item.liked
+                  ? "border-brand-border bg-brand-subtle text-accent"
+                  : "border-ink-200 bg-surface text-ink-700 hover:bg-ink-100")
+              }
+            >
+              <ThumbsUp size={14} fill={item.liked ? "currentColor" : "none"} /> {item.liked ? t("已赞") : t("点赞")}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onPatch(item.id, { starred: !item.starred })}

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { aiEnabled, config, pushEnabled } from "../config.ts";
 import { all, get, run, tx } from "../db.ts";
 import { demoteEditorialGoods, demoteOfflineCategory, enforceFreebieEvidence, enrichItem, FREEBIE_ONLY_SOURCES, isCategory, resolveKind, type Category, type ContentKind } from "../enrich/index.ts";
@@ -5,6 +6,7 @@ import { calibrateScoreByObtain, resolveDbMergeKey } from "../enrich/alias.ts";
 import { getAiSettings, matchesEntryNoise, shouldPassSourceToAi, shouldReview, type AiVerdict } from "../enrich/ai.ts";
 import { enqueueForAi, reviewFreshNow, setPostReviewHandler } from "../enrich/ai-queue.ts";
 import { isBlocked, loadActiveBlockRules } from "../enrich/blocklist.ts";
+import { syncBlockedForItems } from "../enrich/blocked-store.ts";
 import { getRetention } from "../retention.ts";
 import { hasCookieConfiguredForSource } from "../cookie-store.ts";
 import { getPushSettings, pushInstant, pushReviewedByIds } from "../instant.ts";
@@ -50,7 +52,23 @@ export const COLLECTORS: Collector[] = [
 ];
 const BY_KIND = new Map(COLLECTORS.map((c) => [c.kind, c]));
 
-/** 内置源清单；collector 落地后在此追加。 */
+/**
+ * 内置源清单；collector 落地后在此追加。
+ *
+ * `enabled` 是**种子默认值**，只在新建 `sources` 行时生效（见 ensureSources）：
+ * 管理员在面板里改过启停之后，种子的值不会覆盖它——包括种子指纹变化那一次同步，
+ * 也不会动 `enabled`（只有 kind / config / interval_sec 会跟着种子走）。
+ *
+ * 因此「生产上已经关掉、但种子里还写着 enabled: true」的源，会在换库/重装后重新长出来。
+ * 2026-12-07 按生产 `sources.enabled = 0` 的实况把这 16 个补成 `enabled: false`：
+ * bili-freebies、cheapshark-free、rss-chinanews-scroll、rss-chinanews-world、rss-freebieshark、
+ * rss-freeflys、rss-freestufftimes、rss-heyitsfree、rss-lowendtalk、rss-ozbargain、
+ * rss-reddit-apphookup、rss-reddit-efreebies、rss-reddit-freebies、rss-reddit-freeebooks、
+ * rss-reddit-freegames、rss-reddit-freegamesonsteam。
+ * 例外：xhs-search（ingest 类）保持 `enabled: true`——它没有 Cookie 时本来就不会被调度，
+ * 一旦管理员配好小红书 Cookie 就应当自动接管，禁在种子里反而把这条路堵死。
+ * 以后再关某个源，请同时改这里，否则新库会把它重新打开。
+ */
 export const SEEDS: SourceSeed[] = [
   { id: "linuxdo-welfare", name: "LINUX DO · 福利羊毛", kind: "linuxdo", enabled: true, intervalSec: 300, config: { categoryId: 36, rssSlug: "welfare", categoryName: "福利羊毛" } },
   { id: "linuxdo-resource", name: "LINUX DO · 资源荟萃", kind: "linuxdo", enabled: true, intervalSec: 600, config: { categoryId: 14, rssSlug: "resource", categoryName: "资源荟萃", fixedCategory: "pan" } },
@@ -114,7 +132,7 @@ export const SEEDS: SourceSeed[] = [
   { id: "rss-deepflood", name: "DeepFlood · AI与实用资源", kind: "rss", enabled: true, intervalSec: 900, config: { feeds: [{ id: "deepflood", url: "https://www.deepflood.com/rss.xml", limit: 30 }] } },
   { id: "rss-nodeloc", name: "NodeLoc · 中文羊毛与VPS", kind: "rss", enabled: true, intervalSec: 900, config: { feeds: [{ id: "nodeloc", url: "https://www.nodeloc.com/latest.rss", limit: 30 }] } },
   { id: "rss-meta-appinn", name: "小众软件论坛 · 发现频道", kind: "rss", enabled: true, intervalSec: 1800, config: { feeds: [{ id: "meta-appinn", url: "https://meta.appinn.net/c/faxian/10.rss", limit: 25 }] } },
-  { id: "rss-lowendtalk", name: "LowEndTalk · 黑五/VPS一手", kind: "rss", enabled: true, intervalSec: 1800, config: { kindHint: "deal", categoryHint: "vps", feeds: [{ id: "lowendtalk", url: "https://lowendtalk.com/categories/offers/feed.rss", limit: 25, categoryHint: "vps" }] } },
+  { id: "rss-lowendtalk", name: "LowEndTalk · 黑五/VPS一手", kind: "rss", enabled: false, intervalSec: 1800, config: { kindHint: "deal", categoryHint: "vps", feeds: [{ id: "lowendtalk", url: "https://lowendtalk.com/categories/offers/feed.rss", limit: 25, categoryHint: "vps" }] } },
   { id: "rss-lowendspirit", name: "LowEndSpirit · 低价主机", kind: "rss", enabled: true, intervalSec: 3600, config: { kindHint: "deal", categoryHint: "vps", feeds: [{ id: "lowendspirit", url: "https://lowendspirit.com/discussions/feed.rss", limit: 20, categoryHint: "vps" }] } },
   { id: "rss-vpsgo", name: "VPSGO · 主机促销", kind: "rss", enabled: true, intervalSec: 3600, config: { kindHint: "deal", categoryHint: "vps", feeds: [{ id: "vpsgo", url: "https://www.vpsgo.com/feed", limit: 20, categoryHint: "vps" }] } },
   { id: "rss-vpsxb", name: "VPS小站 · 特价主机", kind: "rss", enabled: true, intervalSec: 3600, config: { kindHint: "deal", categoryHint: "vps", feeds: [{ id: "vpsxb", url: "https://www.vpsxb.net/feed/", limit: 20, categoryHint: "vps" }] } },
@@ -131,7 +149,7 @@ export const SEEDS: SourceSeed[] = [
   { id: "steam-free", name: "Steam · 限时免费", kind: "steam", enabled: true, intervalSec: 1800, config: { count: 50 } },
   { id: "gamerpower", name: "GamerPower · 免费游戏聚合", kind: "gamerpower", enabled: true, intervalSec: 900, config: { query: "type=game", limit: 60 } },
   { id: "gamerpower-loot", name: "GamerPower · 免费礼包与 Key", kind: "gamerpower", enabled: true, intervalSec: 1800, config: { query: "type=loot", limit: 40 } },
-  { id: "cheapshark-free", name: "CheapShark · 免费与 ≤$1 游戏", kind: "cheapshark", enabled: true, intervalSec: 900, config: { upperPrice: 1, pageSize: 40 } },
+  { id: "cheapshark-free", name: "CheapShark · 免费与 ≤$1 游戏", kind: "cheapshark", enabled: false, intervalSec: 900, config: { upperPrice: 1, pageSize: 40 } },
   { id: "rss-itch-free", name: "itch.io · 100% 限免游戏", kind: "rss", enabled: true, intervalSec: 1800, config: { feeds: [{ id: "itch-free", url: "https://itch.io/games/on-sale.xml", limit: 25, only100Off: true }] } },
   { id: "rss-isthereanydeal", name: "IsThereAnyDeal · 喜加一", kind: "rss", enabled: true, intervalSec: 900, config: { feeds: [{ id: "itad", url: "https://isthereanydeal.com/feeds/US/giveaways.rss", limit: 30 }] } },
   { id: "rss-indiegamebundles", name: "IndieGameBundles · 免费游戏", kind: "rss", enabled: true, intervalSec: 1800, config: { feeds: [{ id: "indiegamebundles", url: "https://www.indiegamebundles.com/category/free/feed/", limit: 25 }] } },
@@ -160,14 +178,14 @@ export const SEEDS: SourceSeed[] = [
   { id: "rss-iplaysoft", name: "异次元软件世界", kind: "rss", enabled: true, intervalSec: 3600, config: { feeds: [{ id: "iplaysoft", url: "https://www.iplaysoft.com/feed", limit: 25 }] } },
 
   // === Reddit 高纯度白嫖社区（适度拉长间隔防 429）===
-  { id: "rss-reddit-freegames", name: "Reddit · FreeGameFindings", kind: "rss", enabled: true, intervalSec: 7200, config: { feeds: [{ id: "freegamefindings", url: "https://www.reddit.com/r/FreeGameFindings/hot.rss", limit: 30 }] } },
-  { id: "rss-reddit-freebies", name: "Reddit · freebies", kind: "rss", enabled: true, intervalSec: 7200, config: { feeds: [{ id: "freebies", url: "https://www.reddit.com/r/freebies/hot.rss", limit: 25 }] } },
+  { id: "rss-reddit-freegames", name: "Reddit · FreeGameFindings", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "freegamefindings", url: "https://www.reddit.com/r/FreeGameFindings/hot.rss", limit: 30 }] } },
+  { id: "rss-reddit-freebies", name: "Reddit · freebies", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "freebies", url: "https://www.reddit.com/r/freebies/hot.rss", limit: 25 }] } },
   { id: "rss-reddit-efreebies", name: "Reddit · eFreebies", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "efreebies", url: "https://www.reddit.com/r/efreebies/hot.rss", limit: 25 }] } },
-  { id: "rss-reddit-apphookup", name: "Reddit · AppHookup（App 限免）", kind: "rss", enabled: true, intervalSec: 7200, config: { feeds: [{ id: "apphookup", url: "https://www.reddit.com/r/AppHookup/hot.rss", limit: 25 }] } },
-  { id: "rss-reddit-freeebooks", name: "Reddit · FreeEBOOKS", kind: "rss", enabled: true, intervalSec: 7200, config: { feeds: [{ id: "freeebooks", url: "https://www.reddit.com/r/FreeEBOOKS/hot.rss", limit: 25 }] } },
-  { id: "rss-reddit-freegamesonsteam", name: "Reddit · FreeGamesOnSteam", kind: "rss", enabled: true, intervalSec: 7200, config: { feeds: [{ id: "freegamesonsteam", url: "https://www.reddit.com/r/FreeGamesOnSteam/hot.rss", limit: 25 }] } },
-  { id: "rss-reddit-gamedeals", name: "Reddit · GameDeals（含打折）", kind: "rss", enabled: true, intervalSec: 7200, config: { feeds: [{ id: "gamedeals", url: "https://www.reddit.com/r/GameDeals/hot.rss", limit: 30 }] } },
-  { id: "rss-reddit-googleplay", name: "Reddit · GooglePlayDeals", kind: "rss", enabled: true, intervalSec: 7200, config: { feeds: [{ id: "googleplaydeals", url: "https://www.reddit.com/r/googleplaydeals/hot.rss", limit: 30 }] } },
+  { id: "rss-reddit-apphookup", name: "Reddit · AppHookup（App 限免）", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "apphookup", url: "https://www.reddit.com/r/AppHookup/hot.rss", limit: 25 }] } },
+  { id: "rss-reddit-freeebooks", name: "Reddit · FreeEBOOKS", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "freeebooks", url: "https://www.reddit.com/r/FreeEBOOKS/hot.rss", limit: 25 }] } },
+  { id: "rss-reddit-freegamesonsteam", name: "Reddit · FreeGamesOnSteam", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "freegamesonsteam", url: "https://www.reddit.com/r/FreeGamesOnSteam/hot.rss", limit: 25 }] } },
+  { id: "rss-reddit-gamedeals", name: "Reddit · GameDeals（含打折）", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "gamedeals", url: "https://www.reddit.com/r/GameDeals/hot.rss", limit: 30 }] } },
+  { id: "rss-reddit-googleplay", name: "Reddit · GooglePlayDeals", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "googleplaydeals", url: "https://www.reddit.com/r/googleplaydeals/hot.rss", limit: 30 }] } },
 
   // === 综合样品与地区好价 ===
   { id: "rss-freebieshark", name: "FreebieShark 免费样品", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "freebieshark", url: "https://www.freebieshark.com/feed/", limit: 25 }] } },
@@ -186,7 +204,7 @@ export const SEEDS: SourceSeed[] = [
   { id: "nga-carpool", name: "NGA · 分享活动买家互助（拼车拼单）", kind: "nga", enabled: true, intervalSec: 900, config: { fid: 613, forumName: "分享活动买家互助", categoryHint: "goods" } },
   { id: "nga-trade", name: "NGA · 二手交易", kind: "nga", enabled: true, intervalSec: 1200, config: { fid: 498, forumName: "二手交易", categoryHint: "trade" } },
 // B站关键词搜索：wbi 签名免登录可用，抓「喜加一 / 白嫖 / 限免」类视频；内容为视频，靠 AI 一审判 kind
-  { id: "bili-freebies", name: "B站 · 喜加一与白嫖搜索", kind: "bili", enabled: true, intervalSec: 1800, config: { keywords: ["免费领取", "白嫖", "喜加一", "限时免费"], limitPerKeyword: 15 } },
+  { id: "bili-freebies", name: "B站 · 喜加一与白嫖搜索", kind: "bili", enabled: false, intervalSec: 1800, config: { keywords: ["免费领取", "白嫖", "喜加一", "限时免费"], limitPerKeyword: 15 } },
 // 微博：PC ajax 搜索 + 盯人，需 weibo.com 登录 Cookie（SUB）；无官方 RSS，RSSHub 公共实例已全挂
   // 实测关键词搜索结果噪声极高（擦边图包、手游私服、"白嫖奶茶教程"刷屏），默认关闭；
   // 要启用建议改成盯人模式：config 里给 uids: ["<羊毛博主 uid>", ...]，质量远高于关键词搜索
@@ -236,8 +254,8 @@ export const SEEDS: SourceSeed[] = [
     },
   },
   { id: "rss-chinanews-china", name: "中新网 · 时政国内", kind: "rss", enabled: true, intervalSec: 1800, config: { feeds: [{ id: "chinanews-china", url: "https://www.chinanews.com.cn/rss/china.xml", limit: 20, categoryHint: "news" }] } },
-  { id: "rss-chinanews-world", name: "中新网 · 国际要闻", kind: "rss", enabled: true, intervalSec: 3600, config: { feeds: [{ id: "chinanews-world", url: "https://www.chinanews.com.cn/rss/world.xml", limit: 20, categoryHint: "news" }] } },
-  { id: "rss-chinanews-scroll", name: "中新网 · 滚动要闻", kind: "rss", enabled: true, intervalSec: 1800, config: { feeds: [{ id: "chinanews-scroll", url: "https://www.chinanews.com.cn/rss/scroll-news.xml", limit: 25, categoryHint: "news" }] } },
+  { id: "rss-chinanews-world", name: "中新网 · 国际要闻", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "chinanews-world", url: "https://www.chinanews.com.cn/rss/world.xml", limit: 20, categoryHint: "news" }] } },
+  { id: "rss-chinanews-scroll", name: "中新网 · 滚动要闻", kind: "rss", enabled: false, intervalSec: 1800, config: { feeds: [{ id: "chinanews-scroll", url: "https://www.chinanews.com.cn/rss/scroll-news.xml", limit: 25, categoryHint: "news" }] } },
   { id: "rss-gnews-cn", name: "Google News · 中文要闻", kind: "rss", enabled: false, intervalSec: 1800, config: { feeds: [{ id: "gnews-cn", url: "https://news.google.com/rss?hl=zh-CN&gl=CN&ceid=CN:zh-Hans", limit: 25, categoryHint: "news" }] } },
   { id: "rss-gnews-world", name: "Google News · 国际头条", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "gnews-world", url: "https://news.google.com/rss/headlines/section/topic/WORLD?hl=zh-CN&gl=CN&ceid=CN:zh-Hans", limit: 20, categoryHint: "news" }] } },
   { id: "rss-bbc-zh", name: "BBC 中文 · 国际要闻", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "bbc-zh", url: "https://feeds.bbci.co.uk/zhongwen/simp/rss.xml", limit: 20, categoryHint: "news" }] } },
@@ -301,6 +319,9 @@ export const SEEDS: SourceSeed[] = [
   { id: "rss-macrumors", name: "MacRumors", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "news", categoryHint: "tech", feeds: [{ id: "macrumors", url: "https://www.macrumors.com/feed/", limit: 20, categoryHint: "tech" }] } },
   { id: "rss-wired", name: "Wired", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "news", categoryHint: "tech", feeds: [{ id: "wired", url: "https://www.wired.com/feed/rss", limit: 20, categoryHint: "tech" }] } },
   { id: "rss-appleinsider", name: "AppleInsider", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "news", categoryHint: "tech", feeds: [{ id: "appleinsider", url: "https://appleinsider.com/rss/news/", limit: 20, categoryHint: "tech" }] } },
+  { id: "rss-androidauthority", name: "Android Authority", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "news", categoryHint: "tech", feeds: [{ id: "androidauthority", url: "https://www.androidauthority.com/feed/", limit: 20, categoryHint: "tech" }] } },
+  { id: "rss-gsmarena", name: "GSMArena", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "news", categoryHint: "tech", feeds: [{ id: "gsmarena", url: "https://www.gsmarena.com/rss-news-reviews.php", limit: 20, categoryHint: "tech" }] } },
+  { id: "rss-xda", name: "XDA Developers", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "news", categoryHint: "tech", feeds: [{ id: "xda", url: "https://www.xda-developers.com/feed/", limit: 20, categoryHint: "tech" }] } },
   { id: "rss-hellogithub", name: "HelloGitHub 月刊", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "info", categoryHint: "opensource", feeds: [{ id: "hellogithub", url: "https://hellogithub.com/rss", limit: 10, categoryHint: "opensource" }] } },
   { id: "github-free-for-dev", name: "GitHub · free-for-dev", kind: "github-readme", enabled: true, config: { repos: [{ repo: "ripienaar/free-for-dev", limit: 60 }] } },
   { id: "github-public-apis", name: "GitHub · 免费公开 API", kind: "github-readme", enabled: true, config: { repos: [{ repo: "public-apis/public-apis", limit: 40 }] } },
@@ -495,6 +516,18 @@ type SourceRow = {
   cursor: string | null;
 };
 
+/**
+ * 一版种子的指纹：kind / config / intervalSec 的稳定序列化。
+ * 「种子变了」= 指纹变了，此时才允许覆盖 config 与 interval_sec；
+ * name 永远不覆盖（管理员可以改名，且改名不该被下一次采集静默改回）。
+ */
+function seedFingerprint(s: SourceSeed): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ kind: s.kind, config: s.config ?? {}, intervalSec: s.intervalSec ?? 10800 }))
+    .digest("hex")
+    .slice(0, 32);
+}
+
 /** 轻量按需同步：源已在库里时只做一次 SELECT，不跑全量 upsert；缺失时才跑一次 ensureSources() 补齐（如部署后新增的 SEEDS）。 */
 export function ensureSourceExists(sourceId: string): void {
   const row = get<{ id: string }>("SELECT id FROM sources WHERE id = ?", sourceId);
@@ -504,20 +537,47 @@ export function ensureSourceExists(sourceId: string): void {
 export function ensureSources(seeds: SourceSeed[] = SEEDS): void {
   const now = new Date().toISOString();
   for (const s of seeds) {
+    const fingerprint = seedFingerprint(s);
+    const existing = get<{ id: string }>("SELECT id FROM sources WHERE id = ?", s.id);
+    const stored = get<{ hash: string }>("SELECT hash FROM source_seed_versions WHERE source_id = ?", s.id)?.hash;
+    // 三种情况：新源直接按种子建；老库（没有指纹记录）只同步 kind，配置留给下面的 upgrades；
+    // 指纹变了（种子的 config / interval / kind 被改过）才整份套用种子的 config 与周期。
+    const syncSeedState = existing !== undefined && stored !== undefined && stored !== fingerprint;
+    if (!existing) {
+      run(
+        "INSERT INTO sources (id, name, kind, enabled, config, interval_sec, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        s.id,
+        s.name,
+        s.kind,
+        s.enabled === false ? 0 : 1,
+        JSON.stringify(s.config ?? {}),
+        s.intervalSec ?? 10800,
+        now,
+      );
+    } else if (syncSeedState) {
+      run(
+        "UPDATE sources SET kind = ?, config = ?, interval_sec = ? WHERE id = ?",
+        s.kind,
+        JSON.stringify(s.config ?? {}),
+        s.intervalSec ?? 10800,
+        s.id,
+      );
+    } else {
+      // 种子没变：只同步 kind（面板没有 kind 编辑入口），name / config / interval / enabled 都是管理员的
+      run("UPDATE sources SET kind = ? WHERE id = ?", s.kind, s.id);
+    }
     run(
-      `INSERT INTO sources (id, name, kind, enabled, config, interval_sec, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind`,
+      `INSERT INTO source_seed_versions (source_id, hash, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(source_id) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at`,
       s.id,
-      s.name,
-      s.kind,
-      s.enabled === false ? 0 : 1,
-      JSON.stringify(s.config ?? {}),
-      s.intervalSec ?? 10800,
+      fingerprint,
       now,
     );
   }
-  // 老库平滑升级：仅当历史源仍是旧版默认 config 时刷新过滤规则，绝不覆盖用户手动修改的配置与启停开关
+  // deprecated：老库的历史默认值补丁。新逻辑（source_seed_versions 指纹）覆盖「种子变了」的常规升级，
+  // 这 9 条只负责「迁移前配置仍是某版旧默认值」的库——字符串精确匹配，用户改过一个字符就不命中。
+  // 保留是刻意的：删掉会让这些库永远升不到新版默认 config；新增种子变更请改 SEEDS，不要再加这里的条目。
+  // 仅当历史源仍是旧版默认 config 时刷新过滤规则，绝不覆盖用户手动修改的配置与启停开关
   const upgrades: Array<[string, string, string]> = [
     [
       "rss-nodeseek",
@@ -640,6 +700,12 @@ function persist(
   let inserted = 0;
   const fresh: FreshItem[] = [];
   let skipped = 0;
+  /**
+   * 本次新增或更新过的条目（给 blocked_items 做增量匹配用）。
+   * 重复采集时标题/摘要可能变、status 也可能在 active/expired 之间翻转，
+   * 不复算就会出现「该拦的没拦、不该拦的继续拦」和「恢复 active 后漏拦」。
+   */
+  const touchedRows: { id: number; source_id: string; title: string; summary: string | null }[] = [];
   const now = new Date().toISOString();
   const staleCutoffMs = Date.now() - Math.max(getRetention().keptDays, 7) * 86_400_000;
   const srcHints = getSourceHints(sourceId);
@@ -835,6 +901,8 @@ const scoreCtx = {
           status,
           existing.id,
         );
+        // 更新路径也要重算屏蔽命中：标题/摘要可能变了，status 也可能在 active/expired 之间翻转
+        touchedRows.push({ id: existing.id, source_id: sourceId, title: e.title, summary: e.summary ?? null });
         skipped += 1;
         continue;
       }
@@ -880,6 +948,12 @@ const scoreCtx = {
           now,
         );
         inserted += 1;
+        touchedRows.push({
+          id: Number(res.lastInsertRowid),
+          source_id: sourceId,
+          title: e.title,
+          summary: e.summary ?? null,
+        });
         fresh.push({
           id: Number(res.lastInsertRowid),
           title: e.title,
@@ -909,6 +983,17 @@ canonicalId: null,
     }
   });
 
+  // 写入侧增量匹配正则屏蔽规则（O(条目数 × 规则数)），命中结果落 blocked_items。
+  // 新增与**更新**都要复算：重复采集时标题/摘要会变、status 会在 active/expired 之间翻转，
+  // 列表查询只读这张表，不复算就会出现「该拦的没拦」和「恢复 active 后漏拦」。
+  if (touchedRows.length) {
+    try {
+      syncBlockedForItems(touchedRows);
+    } catch (err) {
+      // 屏蔽结果写失败不能影响入库：宁可少屏蔽一条，也不能丢数据
+      console.error("[blocklist] 写入屏蔽结果失败:", err instanceof Error ? err.message : String(err));
+    }
+  }
   return { inserted, skipped, fresh };
 }
 

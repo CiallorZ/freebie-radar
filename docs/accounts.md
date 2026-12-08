@@ -83,7 +83,9 @@ SESSION_SECRET=
 - 响应带 `ETag`，命中返回 `304`；个人源为 `private, no-store`，不能作为公共 CDN 缓存
 - 描述用 CDATA 包纯文本（不是 HTML），阅读器不会把正文里的 `<` 当标签
 - 个人链接本身就是凭据，泄露了就到「我的」里重置 Token
-
+- **游客可见性对公开源同样生效**：`/rss.xml`、`/api/rss`、`/api/digests/:date`、`/api/items/:id`、`/api/items/:id/related`、`/api/hot`、`/api/export` 与网页列表共用同一套口径（`src/server/routes.ts` 的 `guestHiddenClause`），公开站未登录访客拿不到 `GUEST_HIDDEN_CATEGORIES`（默认 pan/course）与非 `active` 状态。隐藏分类的条目在详情与相关条目里按 404 / 空列表处理，**其它分类的详情照旧返回正文全文**——只拦分类，不砍游客的阅读
+- **日报在生成期就按公开口径生成**：日报/周报的正文与热词是生成时固化的（`src/server/digest.ts` 的 `digestHiddenCategories`），所以隐藏分类在 `pickDaily` / `pickWeekly` 与周报热词那一步就剔掉，而不是等响应时再过滤；`SITE_MODE=selfhost` 下不生效
+- **个人 token 源按账号口径，不按游客口径**：`/rss/u/<token>.xml` 带的是某个登录用户的身份，`GUEST_HIDDEN_CATEGORIES` 只拦未登录访客，所以它和 `/api/items` 登录态看到的内容一致（个人稿与推送里出现网盘条目是预期的）。若要「连登录用户也隐藏」，那是另一个开关，不要复用游客这个
 ## 7. 入站提示
 
 `settings.onboarding` 存标题、正文、引导卡片开关与版本号：

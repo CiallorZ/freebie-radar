@@ -166,11 +166,17 @@ function clusterDedupe(rows: Row[]): Array<{ row: Row; count: number }> {
 
 const cache = new Map<string, HotReport>();
 
-export function buildHotReport(windowHours = 24, rawScope?: string): HotReport {
+/**
+ * `hiddenCategories` 是**调用方**的可见性口径（公开站未登录访客 = `GUEST_HIDDEN_CATEGORIES`）。
+ * 报告有 10 分钟缓存，所以隐藏口径必须进 bucket key：否则游客的过滤结果会发给登录用户，
+ * 或者反过来把已过滤的「空热点」缓存给所有人。
+ */
+export function buildHotReport(windowHours = 24, rawScope?: string, hiddenCategories: string[] = []): HotReport {
   const hours = Math.min(Math.max(Math.round(windowHours), 1), 168);
   const scope = normalizeScope(rawScope);
+  const hidden = [...new Set(hiddenCategories)].sort();
   const now = new Date();
-  const bucket = `${hours}:${scope}:${Math.floor(now.getTime() / 600_000)}:${dbRevision()}`;
+  const bucket = `${hours}:${scope}:${Math.floor(now.getTime() / 600_000)}:${dbRevision()}:${hidden.join(",")}`;
   const hit = cache.get(bucket);
   if (hit) return hit;
   if (cache.size > 8) cache.clear();
@@ -186,9 +192,13 @@ export function buildHotReport(windowHours = 24, rawScope?: string): HotReport {
       WHERE status = 'active'
         AND (ai_keep = 1 OR ai_keep IS NULL)
         AND (kind IS NULL OR kind != 'noise')
-        AND COALESCE(published_at, first_seen_at) >= ?
-      ORDER BY COALESCE(ai_quality, 0) DESC, score DESC, COALESCE(published_at, first_seen_at) DESC`,
+        AND COALESCE(published_at, first_seen_at) >= ?` +
+        // 隐藏分类在 SQL 层就剔掉：热词、分类分布、热点新闻三处都从这批行派生，
+        // 只过滤渲染结果会漏掉「热词里出现网盘标题」这种间接泄露。
+        (hidden.length ? `\n        AND COALESCE(category, 'other') NOT IN (${hidden.map(() => "?").join(",")})` : "") +
+      `\n      ORDER BY COALESCE(ai_quality, 0) DESC, score DESC, COALESCE(published_at, first_seen_at) DESC`,
     new Date(now.getTime() - 2 * hours * 3_600_000).toISOString(),
+    ...hidden,
   );
 
   const rawCurrent: Row[] = [];

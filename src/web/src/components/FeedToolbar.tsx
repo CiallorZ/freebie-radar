@@ -3,7 +3,7 @@ import { FeedViewSwitch, type FeedView } from "./FeedViewSwitch.tsx";
 import { t } from "../lib/i18n.ts";
 
 /** One calm row: what this channel enforces, how many items, how to view them, and the rare actions. */
-export function FeedToolbar({ policyLabels, loading, total, view, onView, showSummary, canToggleSummary, onToggleSummary, canMarkRead, onMarkRead }: {
+export function FeedToolbar({ policyLabels, loading, total, view, onView, showSummary, canToggleSummary, onToggleSummary, canMarkRead, onMarkRead, personal, canPersonalize, personalAvailable, onTogglePersonal }: {
   policyLabels: string[];
   loading: boolean;
   total: number;
@@ -14,6 +14,10 @@ export function FeedToolbar({ policyLabels, loading, total, view, onView, showSu
   onToggleSummary: () => void;
   canMarkRead: boolean;
   onMarkRead: () => void;
+  personal: boolean;
+  canPersonalize: boolean;
+  personalAvailable: boolean;
+  onTogglePersonal: () => void;
 }) {
   const full = policyLabels.length ? policyLabels.map((label) => t(label)).join(" · ") : t("按当前视图浏览");
   return <div className="feed-toolbar">
@@ -32,6 +36,7 @@ export function FeedToolbar({ policyLabels, loading, total, view, onView, showSu
         <summary aria-label={t("更多操作")} title={t("更多操作")}><MoreHorizontal size={16} aria-hidden="true" /></summary>
         <div className="feed-more-menu">
           {canToggleSummary && <button type="button" aria-pressed={showSummary} onClick={onToggleSummary}>{t("显示摘要")}</button>}
+          {canPersonalize && <button type="button" aria-pressed={personal} disabled={!personalAvailable} onClick={onTogglePersonal} title={personalAvailable ? t("按你的收藏与打开记录微调顺序（只影响本机）") : t("个性化排序只在「高分」排序下生效，切到「高分」后可开启")}>{t("个性化排序（实验）")}</button>}
           <button type="button" disabled={!canMarkRead} onClick={onMarkRead}>{t("标已读")}</button>
         </div>
       </details>

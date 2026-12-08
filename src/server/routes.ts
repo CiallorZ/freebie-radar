@@ -4,7 +4,10 @@ import { catalogWithStatus, deleteProvider, exportAllProviders, exportProvider, 
 import { all, get, run, tx, dbRevision, type SqlValue } from "./db.ts";
 import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowed } from "./security.ts";
 import { reconcileSourceCategory, getSourceHints, getManualClassification } from "./source-settings.ts";
-import { getClassificationSettings, saveClassificationSettings } from "./classification-settings.ts";
+import { getClassificationSettings, readClassificationAudit, saveClassificationSettings } from "./classification-settings.ts";
+import { buildCategoryMultipliers, reorderByPreference } from "./personalize.ts";
+import { getChannels, getChannelsSnapshot, resetChannels, saveChannels } from "./channels.ts";
+import { DEFAULT_CHANNELS } from "../shared/channels.ts";
 import { contentSignals } from "./enrich/evidence.ts";
 import { enrichItem, resolveKind } from "./enrich/index.ts";
 import { guessObtain } from "./enrich/obtain.ts";
@@ -52,7 +55,7 @@ import {
   runSource,
 } from "./collectors/index.ts";
 import type { RawItem } from "./collectors/types.ts";
-import { lastDigests, runDaily, runWeekly } from "./digest.ts";
+import { formatDigestText, lastDigests, runDaily, runWeekly } from "./digest.ts";
 import { buildHotReport, sourceQuality } from "./hot.ts";
 import { sendTelegram } from "./telegram.ts";
 import {
@@ -77,6 +80,9 @@ import {
   saveAiSettings,
   testAiConnection,
   reclassifyStoredItems,
+  classificationAuditState,
+  runClassificationAudit,
+  listAvailableModels,
   type AiSettings,
 type BackfillMode,
   aiDedupClusterStats,
@@ -98,12 +104,12 @@ import {
   PRESET_NOISE_PATTERNS,
   type BlockRule,
 } from "./enrich/blocklist.ts";
+import { blockRebuildInFlight, blockedItemCount, rebuildRegexBlocked, syncBlockedForItems } from "./enrich/blocked-store.ts";
 import {
   CATEGORY_DESC,
   CATEGORY_GROUPS,
   CATEGORY_KEYS,
   CATEGORY_LABEL,
-  CHANNELS,
   KIND_LABEL,
   KIND_ORDER,
   OBTAIN_KEYS,
@@ -111,6 +117,34 @@ import {
   isCategory,
   isContentKind,
 } from "../shared/taxonomy.ts";
+
+/**
+ * 读一个 JSON 对象请求体。
+ *
+ * 这些接口的 body 是可选的（不传就用已保存的配置），但传了就必须是对象：
+ * JSON `null`、字符串、数组都是调用方写错了，回 400 比「当成空配置去真跑一次
+ * AI 请求」诚实，否则会悄悄消耗真实 token 或直接 500。
+ * @param c - Hono 上下文。
+ * @returns 解析出的对象；请求体不是对象时返回 `null`。
+ */
+async function readJsonObject(
+  c: { req: { text: () => Promise<string> } },
+  options: { allowEmpty?: boolean } = {},
+): Promise<Record<string, unknown> | null> {
+  const raw = await c.req.text().catch(() => "");
+  // 不带 body 的语义由路由自己定：有的接口「用已保存配置跑」是合法调用，
+  // 有的接口（探测）必须由调用方显式给出目标地址。
+  if (raw.trim() === "") return options.allowEmpty === false ? null : {};
+  let body: unknown;
+  try {
+    body = JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+  // JSON null、字符串、数字、数组都是调用方写错了：回 400 比当成空配置去真跑一次 AI 请求诚实。
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return null;
+  return body as Record<string, unknown>;
+}
 
 /**
  * 校验数据源上的分类/形态兜底提示。
@@ -159,6 +193,8 @@ export type ItemRow = {
   ai: string | null;
   read_at?: string | null;
   pushed_at?: string | null;
+  /** 获取方式：LIST_COLUMNS 选了这一列，日报正文重拼时要用 */
+  obtain?: string | null;
   first_seen_at: string;
   last_seen_at: string;
   canonical_id?: number | null;
@@ -205,6 +241,7 @@ function shape(row: ItemRow, keywords: string[] = [], blockedBy: string | null =
     ai,
     starred: row.starred === 1,
     read: Boolean(row.read_at),
+    liked: false,
     raw: undefined,
     matched: matchKeywords(row, keywords),
     blockedBy,
@@ -216,9 +253,9 @@ function shape(row: ItemRow, keywords: string[] = [], blockedBy: string | null =
  * items 表里的 starred / read_at 是自建站的全局状态，公开站不能拿来给用户看，
  * 否则 A 的收藏会显示成 B 的收藏。
  */
-function applyUserStates<T extends { id: number; starred: boolean; read: boolean }>(list: T[], userId: number | null): T[] {
+function applyUserStates<T extends { id: number; starred: boolean; liked: boolean; read: boolean }>(list: T[], userId: number | null): T[] {
   if (!list.length) return list;
-  if (!userId) return isPublicSite ? list.map((item) => ({ ...item, starred: false, read: false })) : list;
+  if (!userId) return isPublicSite ? list.map((item) => ({ ...item, starred: false, liked: false, read: false })) : list;
   const states = loadUserStates(
     userId,
     list.map((x) => x.id),
@@ -227,6 +264,7 @@ function applyUserStates<T extends { id: number; starred: boolean; read: boolean
     const s = states.get(it.id);
     it.starred = s?.starred ?? false;
     it.read = s?.read ?? false;
+    it.liked = s?.liked ?? false;
     if (s?.hidden) Object.assign(it, { status: "ignored" });
   }
   return list;
@@ -493,11 +531,82 @@ function createClusterScope(): (kind: string | null | undefined, category: strin
   };
 }
 /**
+ * 屏蔽规则命中统计（`GET /api/block-rules` 的数据源）。
+ *
+ * 以前这个接口在请求体里跑两遍 R×I 匹配：一遍算每条规则的 hits，一遍算「被任意启用规则挡掉多少条」。
+ * 现在合并成一遍——每个条目的 text 只拼一次、每条规则只编译一次，两处统计在同一次匹配里累加。
+ *
+ * 结果按 `dbRevision()` 缓存：规则、条目、状态任何写入都会让 revision 变化，所以永远不会显示旧数据；
+ * 没有写入时重复打开面板是零成本。这里特意不用「固定 30 秒 TTL」——TTL 期间可能返回过期命中数，
+ * 而 revision 方案既简单（一次字符串比较）又不会。
+ */
+type BlockRuleStats = {
+  rules: Array<Omit<BlockRule, "enabled"> & { enabled: boolean; hits: number }>;
+  totalBlocked: number;
+  presets: typeof PRESET_NOISE_PATTERNS;
+};
+
+const blockRuleStatsCache: Map<string, BlockRuleStats> = new Map();
+let blockRuleStatsComputations = 0;
+
+/** 测试用：命中缓存时不重复计算，据此断言缓存真的生效。 */
+export function blockRuleStatsComputationCount(): number {
+  return blockRuleStatsComputations;
+}
+
+export function blockRuleStats(): BlockRuleStats {
+  const revision = dbRevision();
+  const cached = blockRuleStatsCache.get(revision);
+  if (cached) return cached;
+
+  const rules = all<BlockRule>("SELECT id, pattern, mode, scope, enabled, created_at FROM block_rules ORDER BY id DESC");
+  const activeItems = all<{ id: number; source_id: string; title: string; summary: string | null }>(
+    "SELECT id, source_id, title, summary FROM items WHERE status = 'active'",
+  );
+  const matchers = rules.map((rule) => compileRule(rule));
+  const hits = new Array<number>(rules.length).fill(0);
+  let totalBlocked = 0;
+  for (const item of activeItems) {
+    const text = item.title + " " + (item.summary ?? "");
+    let blocked = false;
+    for (let index = 0; index < matchers.length; index += 1) {
+      if (!matchers[index]!(text, item.source_id)) continue;
+      hits[index] = (hits[index] ?? 0) + 1;
+      // 只算一次：被任意一条启用规则命中即计入 totalBlocked（原逻辑是 matchers.some）
+      if (!blocked && rules[index]!.enabled === 1) blocked = true;
+    }
+    if (blocked) totalBlocked += 1;
+  }
+
+  const value: BlockRuleStats = {
+    rules: rules.map((rule, index) => ({ ...rule, enabled: rule.enabled === 1, hits: hits[index] ?? 0 })),
+    totalBlocked,
+    presets: PRESET_NOISE_PATTERNS,
+  };
+  blockRuleStatsComputations += 1;
+  // 只留最新一份：revision 变了旧结果就没用了
+  blockRuleStatsCache.clear();
+  blockRuleStatsCache.set(revision, value);
+  return value;
+}
+/**
  * scope 用于公开站：个人状态（关闭/收藏/已读）存在 user_item_states 里，
  * 必须用自包含 EXISTS 子查询过滤 —— merge=1 时的窗口函数子查询只查 items 单表，
  * 拿不到外层 JOIN 别名，写成 JOIN 会在 merge 模式下直接报错。
  */
 type QueryScope = { userId: number | null; publicMode: boolean; /** 管理员可在公开站查看 review/ignored 等非 active 状态 */ adminView?: boolean };
+
+/**
+ * 游客口径的唯一入口：公开站未登录访客看不到 `GUEST_HIDDEN_CATEGORIES`（默认 pan/course，版权敏感）。
+ * 这条规则只写在 `buildItemsQuery` 里时，RSS / 日报 / 详情 / 相关条目就是后门——凡是「公开可取」的通道都必须经过这里。
+ * 返回 null 表示不隐藏：自建站没有游客概念，已登录用户按账号语义（与 `/api/items` 一致），或没配隐藏分类。
+ * `prefix` 用于带 JOIN 的查询（如 `items.`），避免列名有歧义。
+ */
+function guestHiddenClause(scope: { publicMode: boolean; userId: number | null }, prefix = ""): { clause: string; params: string[] } | null {
+  if (!scope.publicMode || scope.userId !== null || !config.guestHiddenCategories.length) return null;
+  const hidden = config.guestHiddenCategories;
+  return { clause: `COALESCE(${prefix}category, 'other') NOT IN (${hidden.map(() => "?").join(",")})`, params: [...hidden] };
+}
 
 function buildItemsQuery(
   input: Record<string, string | undefined>,
@@ -505,7 +614,7 @@ function buildItemsQuery(
   includeBlocked: boolean,
   scope: QueryScope = { userId: null, publicMode: false },
 ) {
-  const q = applyChannelQuery(input);
+  const q = applyChannelQuery(input, getChannels());
   const where: string[] = [];
   const params: SqlValue[] = [];
 
@@ -538,6 +647,9 @@ function buildItemsQuery(
     where.push("source_id = ?");
     params.push(q.source);
   }
+  // 正向分类用 `category = ?` / `category IN (...)`，不要写成 COALESCE(category, 'other')：
+  // NULL 不等于 other，把 NULL 并进来会让「选了 other」多出一批未分类条目（旧行为里没有）。
+  // 14 条出厂查询的 SQL 与参数必须与改动前逐字节一致。
   if (q.category) {
     const cats = q.category.split(",").map((s) => s.trim()).filter(Boolean);
     if (cats.length === 1) {
@@ -552,10 +664,10 @@ function buildItemsQuery(
   // 这两个分类聚合的是第三方网盘分享链接，公开展示等于向公众提供侵权作品指引。
   // 只在公开站生效：自部署（SITE_MODE=selfhost）没有游客概念，全部分类可见。
   // 这样「一键切换」只需改 SITE_MODE，不用再单独设 GUEST_HIDDEN_CATEGORIES。
-  if (scope.publicMode && scope.userId === null && config.guestHiddenCategories.length) {
-    const hidden = config.guestHiddenCategories;
-    where.push(`COALESCE(category, 'other') NOT IN (${hidden.map(() => "?").join(",")})`);
-    params.push(...hidden);
+  const guestHidden = guestHiddenClause(scope);
+  if (guestHidden) {
+    where.push(guestHidden.clause);
+    params.push(...guestHidden.params);
   }
   // 反向排除分类：真福利频道要把「网盘资源 / 网课教程」这类长期资料型内容挡在外面
   if (q.excludeCategory) {
@@ -696,36 +808,15 @@ function buildItemsQuery(
       }
     }
     if (regexRules.length) {
-      // 正则规则没法下推成 SQL，只能拉全表逐条跑 JS 正则。5000+ 行每次请求都扫一遍要 5-6 秒，
-      // 所以按「规则签名 + 数据版本」缓存结果，规则或条目数变了才重算。
-      const signature = regexRules.map((r) => r.id + ":" + r.pattern + ":" + r.scope).join("|");
-      const version = get<{ n: number; maxId: number }>(
-        "SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS maxId FROM items WHERE status = 'active'",
-      );
-      const cacheKey = signature + "#" + (version?.n ?? 0) + "#" + (version?.maxId ?? 0);
-      if (regexBlockCache.key !== cacheKey) {
-        const candidates = all<{ id: number; source_id: string; title: string; summary: string | null }>(
-          "SELECT id, source_id, title, summary FROM items WHERE status = 'active'",
-        );
-        const compiled = regexRules.map((r) => compileRule(r));
-        const ids: number[] = [];
-        for (const row of candidates) {
-          const text = row.title + " " + (row.summary ?? "");
-          if (compiled.some((fn) => fn(text, row.source_id))) ids.push(row.id);
-        }
-        regexBlockCache = { key: cacheKey, ids };
-      }
-      if (regexBlockCache.ids.length) {
-        where.push(`id NOT IN (${regexBlockCache.ids.map(() => "?").join(",")})`);
-        params.push(...regexBlockCache.ids);
-      }
+      // 正则没法下推成 SQL，但命中结果已经持久化在 blocked_items（见 enrich/blocked-store.ts）：
+      // 这里只做一次 NOT IN 子查询。以前是「拉全表跑 JS 正则 + 按 (规则签名, active 条数, maxId) 缓存」，
+      // 插入任意一条 active 条目就让缓存失效，下一次请求要重算 5-6 秒。
+      where.push("id NOT IN (SELECT item_id FROM blocked_items)");
     }
   }
 
   return { where, params, subKeywords };
 }
-/** 正则屏蔽规则的扫描结果缓存（见 buildItemsQuery 里的说明）。 */
-let regexBlockCache: { key: string; ids: number[] } = { key: "", ids: [] };
 /**
  * 公开读接口白名单：浏览、搜索、导出、健康检查都不需要密码。
  * 其余（推送/推送规则/AI/清理/屏蔽词/订阅/运维/采集）一律需要 ADMIN_TOKEN。
@@ -836,6 +927,12 @@ export function registerApi(app: Hono) {
       ? loadUserBlockRules(id.user.id, getUserPushConfig(id.user.id).useGlobalBlocks)
       : loadActiveBlockRules();
     const scope: QueryScope = { userId: id.user?.id ?? null, publicMode: id.siteMode === "public", adminView: id.isAdmin };
+    // 有效排序要在频道默认值补齐之后才算得准（preset 可能给默认 sort），不能只读 q.sort 的裸值。
+    // 个性化重排只在「按分数」视图生效：newest / oldest / expiring / price_asc 一律与改动前逐条一致。
+    const effectiveSort = applyChannelQuery(q, getChannels()).sort ?? "newest";
+    const personal = q.personal === "1" && effectiveSort === "score" && scope.userId
+      ? buildCategoryMultipliers(scope.userId)
+      : null;
     // 公开站未登录访客：个人收藏/已关闭在 localStorage，前端带 ids 列表来查
     if (scope.publicMode && !scope.userId && q.ids) {
       const ids = q.ids.split(",").map((x) => Number(x.trim())).filter((n) => Number.isInteger(n) && n > 0).slice(0, 100);
@@ -884,7 +981,7 @@ const keyOk = "LENGTH(CAST(title_key AS BLOB)) >= 6";
       params.push(...params.slice());
     }
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-    const order = SORTS[sortName]!;
+    const order = SORTS[effectiveSort] ?? SORTS.newest;
     const rawTotal = get<{ n: number }>(`SELECT COUNT(*) AS n FROM items ${clause}`, ...params)?.n ?? 0;
 
     if (!merge) {
@@ -894,13 +991,14 @@ const keyOk = "LENGTH(CAST(title_key AS BLOB)) >= 6";
         limit,
         offset,
       );
+      const ordered = personal ? reorderByPreference(rows, personal, (row) => row) : rows;
       return c.json({
         total: rawTotal,
         limit,
         offset,
         nextCursor: rows.length >= limit ? encodeCursor(cursorValuesForRow(rows[rows.length - 1]!, sortKeys)) : null,
         items: applyUserStates(
-          rows.map((r) => {
+          ordered.map((r) => {
             const hit = includeBlocked ? matchBlockRules(r, rules) : null;
             return { ...shape(r, subKeywords, hit ? hit.pattern : null), dupCount: 1 };
           }),
@@ -933,6 +1031,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const extraMerged = candidates.length - representatives.length;
     const total = Math.max(representatives.length, rawTotal - extraMerged);
     const page = representatives.slice(offset, offset + limit);
+    // 重排只作用于这一页最终结果（≤ limit），不参与 SQL 召回，也不改 total 与分页语义
+    const orderedPage = personal ? reorderByPreference(page, personal, (entry) => entry.row) : page;
 
     return c.json({
       total,
@@ -944,7 +1044,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
           ? encodeCursor(cursorValuesForRow(page[page.length - 1]!.row, sortKeys))
           : null,
       items: applyUserStates(
-        page.map(({ row: r, dupCount }) => {
+        orderedPage.map(({ row: r, dupCount }) => {
           const hit = includeBlocked ? matchBlockRules(r, rules) : null;
           return {
             ...shape(r, subKeywords, hit ? hit.pattern : null),
@@ -960,13 +1060,20 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.get("/api/items/:id/related", (c) => {
     const id = Number(c.req.param("id"));
     if (!Number.isFinite(id)) return c.json({ error: "bad id" }, 400);
-    const self = get<{ id: number; kind: string | null; category: string | null }>(
-      `SELECT id, kind, category FROM items WHERE id = ?`,
+    // 与详情同口径：游客拿不到隐藏分类（也不看非 active），并且只给列表字段——正文只走详情。
+    // self 与 members 两条路径都要过，只拦一条等于没拦（members 的池子是按 self 的 kind/category 拉的）。
+    const viewer = identityOf(c);
+    const guest = guestHiddenClause({ publicMode: viewer.siteMode === "public", userId: viewer.user?.id ?? null }, "items.");
+    const self = get<ItemRow & { source_name?: string }>(
+      `SELECT items.*, s.name AS source_name
+         FROM items LEFT JOIN sources s ON s.id = items.source_id
+        WHERE items.id = ?` + (guest ? ` AND ${guest.clause} AND items.status = 'active'` : ""),
       id,
+      ...(guest?.params ?? []),
     );
     if (!self) return c.json({ items: [] });
 
-// 与列表的「N 个来源」用同一个池子：同 (kind, category) 分组的 active 条目。
+    // 与列表的「N 个来源」用同一个池子：同 (kind, category) 分组的 active 条目。
     // 这样徽标数字一定等于展开条数 + 1；列表里那个数字就是这么算出来的。
     const pool = loadClusterPool(self.kind, self.category, clusterSince());
     const index = buildClusterIndex(pool);
@@ -977,12 +1084,19 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       .slice(0, 200);
     if (!memberIds.length) return c.json({ items: [] });
 
+    const placeholders = memberIds.map(() => "?").join(",");
     const members = all<ItemRow & { source_name?: string }>(
-      `SELECT ${LIST_COLUMNS}, s.name AS source_name
-         FROM items LEFT JOIN sources s ON s.id = items.source_id
-        WHERE items.id IN (${memberIds.map(() => "?").join(",")})
-        ORDER BY items.score DESC, items.id ASC`,
+      guest
+        // 游客：列表字段（不含正文）+ 同一套可见性；子查询写法避免 LIST_COLUMNS 的裸列名在 JOIN 里歧义
+        ? `SELECT c.*, s.name AS source_name FROM (SELECT ${LIST_COLUMNS} FROM items WHERE items.id IN (${placeholders}) AND ${guest.clause} AND items.status = 'active') c
+             LEFT JOIN sources s ON s.id = c.source_id
+            ORDER BY c.score DESC, c.id ASC`
+        : `SELECT items.*, s.name AS source_name
+             FROM items LEFT JOIN sources s ON s.id = items.source_id
+            WHERE items.id IN (${placeholders})
+            ORDER BY items.score DESC, items.id ASC`,
       ...memberIds,
+      ...(guest?.params ?? []),
     );
     return c.json({
       items: members.map((r) => ({ ...shape(r, [], null), sourceName: r.source_name ?? r.source_id })),
@@ -1017,9 +1131,16 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.get("/api/items/:id", (c) => {
-    const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", Number(c.req.param("id")));
-    if (!row) return c.json({ error: "not found" }, 404);
     const id = identityOf(c);
+    // 游客只想拦「隐藏分类」：命中隐藏分类按 404（id 自增可枚举，不能靠猜 id 拿到内容），
+    // 其它分类的详情照旧返回全文——正文是公开站的产品功能，别被这次安全修复顺手砍掉。
+    const guestHidden = guestHiddenClause({ publicMode: id.siteMode === "public", userId: id.user?.id ?? null });
+    const row = get<ItemRow>(
+      "SELECT * FROM items WHERE id = ?" + (guestHidden ? ` AND ${guestHidden.clause}` : ""),
+      Number(c.req.param("id")),
+      ...(guestHidden?.params ?? []),
+    );
+    if (!row) return c.json({ error: "not found" }, 404);
     if (id.siteMode === "public" && !id.isAdmin && row.status !== "active") return c.json({ error: "not found" }, 404);
     const pubUser = id.siteMode === "public" ? (id.user?.id ?? null) : null;
     const subKeywords =
@@ -1074,6 +1195,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     if (!sets.length) return c.json({ error: "nothing to update" }, 400);
     params.push(id);
     run(`UPDATE items SET ${sets.join(", ")} WHERE id = ?`, ...params);
+    if (typeof body.status === "string") resyncBlockedForItem(id);
     const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", id);
     return row ? c.json(shape(row)) : c.json({ error: "not found" }, 404);
   });
@@ -1097,6 +1219,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         break;
       case "restore":
         run(`UPDATE items SET status = 'active' WHERE id IN (${ph})`, ...ids);
+        // 恢复 active 时重判一次屏蔽命中：过期期间命中行保留着，但规则可能已经改过
+        for (const itemId of ids) resyncBlockedForItem(itemId);
         break;
       default:
         return c.json({ error: "unsupported action" }, 400);
@@ -1106,41 +1230,88 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   // ---- 分类口径（前端/第三方客户端据此渲染，与主页频道保持同一份定义）----
   app.get("/api/taxonomy", (c) => {
+    const snapshot = getChannelsSnapshot();
+    // 存储里的配置坏了要能排查，但错误串只给管理员：普通用户与游客静默用出厂频道，
+    // 不把内部校验细节（哪个分类不存在、JSON 哪里坏了）透露给公开响应。
+    const channelsError = identityOf(c).isAdmin ? (snapshot.error ?? null) : null;
     return c.json({
       categories: CATEGORY_KEYS.map((key) => ({ key, label: CATEGORY_LABEL[key], desc: CATEGORY_DESC[key] })),
       groups: CATEGORY_GROUPS,
-      channels: CHANNELS,
+      // channels 是运行时（可配置）频道，含 visible:false 的；defaultChannels 是出厂快照，供面板「恢复出厂」对照
+      channels: snapshot.channels,
+      // 配置损坏时的具体原因（仅管理员可见，其余为 null）
+      channelsError,
+      defaultChannels: DEFAULT_CHANNELS,
+      // 版本号：写接口必须原样带回，落后就 409（两个页面各改一行时不会互相覆盖）
+      channelsVersion: snapshot.version,
       kinds: KIND_ORDER.map((key) => ({ key, label: KIND_LABEL[key] })),
       obtains: OBTAIN_KEYS.map((key) => ({ key, label: OBTAIN_LABEL[key] })),
     });
   });
+  // ---- 频道配置（写接口需管理权限；读走公开的 /api/taxonomy）----
+  app.put("/api/channels", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const result = saveChannels(body);
+    if (!result.ok) return c.json({ error: result.error, ...(result.version === undefined ? {} : { version: result.version }) }, result.conflict ? 409 : 400);
+    return c.json({ channels: result.channels, defaultChannels: DEFAULT_CHANNELS, version: result.version });
+  });
+  app.post("/api/channels/reset", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const result = resetChannels(body);
+    if (!result.ok) return c.json({ error: result.error, ...(result.version === undefined ? {} : { version: result.version }) }, result.conflict ? 409 : 400);
+    return c.json({ channels: result.channels, defaultChannels: DEFAULT_CHANNELS, version: result.version });
+  });
   // ---- 屏蔽词管理 ----
-  app.get("/api/block-rules", (c) => {
-    const rules = all<BlockRule>("SELECT id, pattern, mode, scope, enabled, created_at FROM block_rules ORDER BY id DESC");
-    const activeItems = all<{ id: number; source_id: string; title: string; summary: string | null }>(
-      "SELECT id, source_id, title, summary FROM items WHERE status = 'active'",
-    );
-    const enriched = rules.map((r) => {
-      const matcher = compileRule(r);
-      let hits = 0;
-      for (const it of activeItems) {
-        if (matcher(it.title + " " + (it.summary ?? ""), it.source_id)) hits += 1;
+  /**
+   * 规则变动后重建正则命中集合（见 enrich/blocked-store.ts）。
+   *
+   * 以前是纯后台（void）跑：规则保存接口立刻返回 `ok`，哪怕这一轮重建因为「连续 3 轮仍有新请求」
+   * 被放弃，调用方也看不出来——规则实际没生效却报成功（S3）。
+   * 现在等这一轮结果再回包，并把状态显式带给调用方：
+   * - `done`：这一轮覆盖了保存后的最新规则集合；
+   * - `incomplete`：重建排队太频繁、达到轮数上限被放弃，新规则要等下次变更/重启才全量生效。
+   * 代价是保存接口多等一次重建（本机 6000 条约 60ms，分批不长时间持锁）。
+   */
+  const rebuildBlockedNow = async (reason: string) => {
+    try {
+      const result = await rebuildRegexBlocked();
+      console.log(`[blocklist] ${reason}后重建命中 ${result.blocked}/${result.scanned} 条，用时 ${result.tookMs}ms`);
+      if (result.incomplete) {
+        return {
+          state: "incomplete" as const,
+          message: "规则已保存，但屏蔽集合重建未完成（规则被持续修改，达到轮数上限），将在下次规则变更或重启时重试",
+          blocked: result.blocked,
+          scanned: result.scanned,
+          patched: result.patched ?? 0,
+        };
       }
-      return { ...r, enabled: r.enabled === 1, hits };
-    });
-
-    // 统计全部启用规则合计挡掉多少条
-    const enabledRules = rules.filter((r) => r.enabled === 1);
-    let totalBlocked = 0;
-    if (enabledRules.length) {
-      const matchers = enabledRules.map((r) => compileRule(r));
-      for (const it of activeItems) {
-        const text = it.title + " " + (it.summary ?? "");
-        if (matchers.some((m) => m(text, it.source_id))) totalBlocked += 1;
-      }
+      return {
+        state: "done" as const,
+        blocked: result.blocked,
+        scanned: result.scanned,
+        patched: result.patched ?? 0,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[blocklist] ${reason}后重建失败，沿用旧集合:`, message);
+      return { state: "failed" as const, message: `规则已保存，但屏蔽集合重建失败：${message}` };
     }
-
-    return c.json({ rules: enriched, totalBlocked, presets: PRESET_NOISE_PATTERNS });
+  };
+  /** 单个条目状态变化（恢复 active）后重判一次屏蔽命中，避免「过期时删了行 → 恢复后漏拦」。 */
+  const resyncBlockedForItem = (itemId: number) => {
+    const row = get<{ id: number; source_id: string; title: string; summary: string | null }>(
+      "SELECT id, source_id, title, summary FROM items WHERE id = ?",
+      itemId,
+    );
+    if (!row) return;
+    try {
+      syncBlockedForItems([row]);
+    } catch (err) {
+      console.error("[blocklist] 状态变更后重判失败:", err instanceof Error ? err.message : String(err));
+    }
+  };
+  app.get("/api/block-rules", (c) => {
+    return c.json({ ...blockRuleStats(), blockedItems: blockedItemCount(), rebuilding: blockRebuildInFlight() });
   });
 
   app.post("/api/block-rules", async (c) => {
@@ -1162,7 +1333,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
           now,
         );
       }
-      return c.json({ ok: true, added: PRESET_NOISE_PATTERNS.length });
+      const blocklistRebuild = await rebuildBlockedNow("导入预设规则");
+      return c.json({ ok: true, added: PRESET_NOISE_PATTERNS.length, blocklistRebuild });
     }
 
     const pattern = (body?.pattern ?? "").trim();
@@ -1177,7 +1349,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       scope,
       now,
     );
-    return c.json({ ok: true });
+    const blocklistRebuild = await rebuildBlockedNow("新增/修改规则");
+    return c.json({ ok: true, blocklistRebuild });
   });
 
   app.patch("/api/block-rules/:id", async (c) => {
@@ -1185,12 +1358,14 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
     if (typeof body.enabled !== "boolean") return c.json({ error: "enabled required" }, 400);
     run("UPDATE block_rules SET enabled = ? WHERE id = ?", body.enabled ? 1 : 0, id);
-    return c.json({ ok: true });
+    const blocklistRebuild = await rebuildBlockedNow("启停规则");
+    return c.json({ ok: true, blocklistRebuild });
   });
 
-  app.delete("/api/block-rules/:id", (c) => {
+  app.delete("/api/block-rules/:id", async (c) => {
     run("DELETE FROM block_rules WHERE id = ?", Number(c.req.param("id")));
-    return c.json({ ok: true });
+    const blocklistRebuild = await rebuildBlockedNow("删除规则");
+    return c.json({ ok: true, blocklistRebuild });
   });
 
   // ---- 数据源管理与手动触发 ----
@@ -1584,12 +1759,23 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.post("/api/ai/test", async (c) => {
-    const draft = (await c.req.json().catch(() => ({}))) as Partial<AiSettings>;
-    return c.json(await testAiConnection(draft));
+    // 不传 body 表示「用已保存的配置测一下」；传了却不是对象是调用方写错了。
+    const body = await readJsonObject(c);
+    if (body === null) return c.json({ error: "无效的请求体" }, 400);
+    return c.json(await testAiConnection(body as Partial<AiSettings>));
+  });
+
+  app.post("/api/ai/models", async (c) => {
+    // 探测必须由调用方显式给出目标地址：非对象乃至空 body 都回 400，
+    // 而不是当成空配置去外呼已保存的端点。
+    const body = await readJsonObject(c, { allowEmpty: false });
+    if (body === null) return c.json({ error: "无效的请求体" }, 400);
+    return c.json(await listAvailableModels(body as Partial<AiSettings>));
   });
 
   app.post("/api/ai/backfill", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { limit?: number; mode?: string };
+    const body = await readJsonObject(c);
+    if (body === null) return c.json({ error: "无效的请求体" }, 400);
     const limit = Math.min(Math.max(Number(body.limit ?? 200), 1), 2000);
     const mode: BackfillMode =
       body.mode === "recent" || body.mode === "rejected" ? body.mode : "pending";
@@ -1597,15 +1783,49 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.post("/api/ai/reclassify", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { scope?: string };
+    const body = await readJsonObject(c);
+    if (body === null) return c.json({ error: "无效的请求体" }, 400);
     const scope = body.scope === "all" ? "all" : "other";
-    return c.json(reclassifyStoredItems(scope));
+    // 分批接口 + 旧的「一次跑完」语义：这个按钮本来就同步阻塞，这里按游标续跑到没有剩余，
+    // 最多 40 批（20000 行）兜底，避免历史库异常大时把请求挂死。
+    let afterId: number | undefined;
+    let scanned = 0;
+    let updated = 0;
+    let movedFromOther = 0;
+    let rerouted = 0;
+    const samples: ReturnType<typeof reclassifyStoredItems>["samples"] = [];
+    for (let index = 0; index < 40; index += 1) {
+      const batch = reclassifyStoredItems(scope, { afterId });
+      scanned += batch.scanned;
+      updated += batch.updated;
+      movedFromOther += batch.movedFromOther;
+      rerouted += batch.rerouted;
+      for (const sample of batch.samples) if (samples.length < 30) samples.push(sample);
+      if (!batch.hasMore || batch.nextAfterId === null) break;
+      afterId = batch.nextAfterId;
+    }
+    return c.json({ scanned, updated, movedFromOther, rerouted, scope, dryRun: false, samples });
   });
 
-  app.get("/api/admin/classification", (c) => c.json({
-    settings: getClassificationSettings(),
-    audit: reclassifyStoredItems("all", { dryRun: true }),
-  }));
+  // 只读快照：绝不在这里跑全量重算（6000 行同步循环会把事件循环占满，同机所有请求排队）。
+  // 需要新数据就 POST /api/admin/classification/audit 起后台任务，再轮询这个接口看进度与结果。
+  app.get("/api/admin/classification", (c) => {
+    const audit = readClassificationAudit();
+    return c.json({
+      settings: getClassificationSettings(),
+      audit: audit.snapshot,
+      auditState: audit.state,
+      auditAgeMs: audit.ageMs,
+      auditRunning: classificationAuditState(),
+    });
+  });
+  app.post("/api/admin/classification/audit", (c) => {
+    const running = classificationAuditState();
+    if (running) return c.json({ started: false, error: "审计正在进行", auditRunning: running }, 409);
+    // 不 await：接口立刻返回，后台按批扫描（每批 500 行，批间让出事件循环）
+    void runClassificationAudit();
+    return c.json({ started: true, auditRunning: classificationAuditState() });
+  });
   app.patch("/api/admin/classification", async (c) => {
     const body = await c.req.json().catch(() => null) as { guardEnabled?: unknown } | null;
     if (typeof body?.guardEnabled !== "boolean") return c.json({ error: "guardEnabled 必须是布尔值" }, 400);
@@ -1623,14 +1843,18 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     return c.json({ category: item.category, ruleKind: item.kind, finalKind: kind, signals: contentSignals(item.title, summary), hints, note: "规则试算，不调用 AI；AI kind 仅用于模拟误判后的校验结果" });
   });
   app.post("/api/admin/classification/reclassify", async (c) => {
-    const body = await c.req.json().catch(() => ({})) as { sourceId?: unknown };
+    const body = (await c.req.json().catch(() => ({}))) as { sourceId?: unknown; afterId?: unknown; batchSize?: unknown };
     const sourceId = typeof body.sourceId === "string" && body.sourceId ? body.sourceId : undefined;
     if (sourceId && !get("SELECT id FROM sources WHERE id = ?", sourceId)) return c.json({ error: "数据源不存在" }, 400);
-    return c.json(tx(() => reclassifyStoredItems("all", { sourceId })));
+    const afterId = typeof body.afterId === "number" && Number.isFinite(body.afterId) ? Math.floor(body.afterId) : undefined;
+    const batchSize = typeof body.batchSize === "number" && Number.isFinite(body.batchSize) ? Math.floor(body.batchSize) : undefined;
+    // 一次一批，事务由 reclassifyStoredItems 自己按批开启：不再在外面套跨全表的长事务（会一直握着写锁）
+    return c.json(reclassifyStoredItems("all", { sourceId, afterId, batchSize }));
   });
 
   app.post("/api/ai/dedup", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { limit?: number };
+    const body = await readJsonObject(c);
+    if (body === null) return c.json({ error: "无效的请求体" }, 400);
     const limit = Math.min(Math.max(Number(body.limit ?? 80), 10), 200);
     return c.json(await runAiDedupBackfill(limit));
   });
@@ -1719,7 +1943,10 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.get("/api/hot", (c) => {
-    return c.json(buildHotReport(Number(c.req.query("hours") ?? 24), c.req.query("scope")));
+    const viewer = identityOf(c);
+    // 热点报告是站级聚合，但「能看到哪些分类」是个人的：游客口径传进去，缓存键会跟着变。
+    const guestHidden = guestHiddenClause({ publicMode: viewer.siteMode === "public", userId: viewer.user?.id ?? null });
+    return c.json(buildHotReport(Number(c.req.query("hours") ?? 24), c.req.query("scope"), guestHidden?.params ?? []));
   });
 
   app.get("/api/source-quality", (c) => {
@@ -1752,8 +1979,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   app.get("/api/digests/:date", (c) => {
     const date = c.req.param("date");
-    const row = get<{ date: string; item_ids: string; payload: string; created_at: string; pushed_at: string | null }>(
-      "SELECT date, item_ids, payload, created_at, pushed_at FROM digests WHERE date = ?",
+    const row = get<{ date: string; item_ids: string; payload: string; created_at: string; pushed_at: string | null; kind: string | null }>(
+      "SELECT date, item_ids, payload, created_at, pushed_at, kind FROM digests WHERE date = ?",
       date,
     );
     if (!row) return c.json({ error: "not found" }, 404);
@@ -1764,17 +1991,62 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       ids = [];
     }
     let text = "";
+    let archiveRange: string | undefined;
+    let archiveHotWords: string[] | undefined;
     try {
-      text = String((JSON.parse(row.payload) as { text?: string }).text ?? "");
+      const payload = JSON.parse(row.payload) as { text?: string; range?: unknown; hotWords?: unknown };
+      text = String(payload.text ?? "");
+      if (typeof payload.range === "string") archiveRange = payload.range;
+      if (Array.isArray(payload.hotWords)) archiveHotWords = payload.hotWords.filter((w): w is string => typeof w === "string");
     } catch {
       text = "";
     }
+    const id = identityOf(c);
+    // 日报和列表共用同一套可见性：游客不能靠「按日期取日报」拿到隐藏分类，也不能看到非 active 的条目。
+    // 游客连带正文一起收紧（id 可枚举，正文是最值得薅的部分）；已登录用户与自建站维持原样。
+    const guestHidden = guestHiddenClause({ publicMode: id.siteMode === "public", userId: id.user?.id ?? null });
+    const digestFilters: string[] = [];
+    const digestParams: SqlValue[] = [];
+    if (id.siteMode === "public" && !id.isAdmin) digestFilters.push("status = 'active'");
+    if (guestHidden) {
+      digestFilters.push(guestHidden.clause);
+      digestParams.push(...guestHidden.params);
+    }
     const rawItems = ids.length
-      ? all<ItemRow>(`SELECT * FROM items WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids)
+      ? all<ItemRow>(
+          `SELECT ${guestHidden ? LIST_COLUMNS : "*"} FROM items WHERE id IN (${ids.map(() => "?").join(",")})` +
+            (digestFilters.length ? ` AND ${digestFilters.join(" AND ")}` : ""),
+          ...ids,
+          ...digestParams,
+        )
       : [];
     const orderMap = new Map(ids.map((id, i) => [id, i]));
     const items = [...rawItems].sort((a, b) => (orderMap.get(a.id) ?? 9999) - (orderMap.get(b.id) ?? 9999));
-    const id = identityOf(c);
+    // 游客看到的是收紧后的条目集：正文要按这批条目重新拼，不能沿用生成时固化的那份
+    // （那份含当时的全部标题，等于把隐藏分类的标题从 text 里漏出去）。
+    if (guestHidden) {
+      text = formatDigestText(
+        items.map((r) => ({
+          id: r.id,
+          source_id: r.source_id,
+          title: r.title,
+          url: r.url,
+          category: r.category,
+          kind: r.kind,
+          score: r.score,
+          expires_at: r.expires_at,
+          published_at: r.published_at,
+          price: r.price,
+          is_free: r.is_free,
+          obtain: r.obtain,
+          ai: r.ai,
+          codes: r.codes,
+        })),
+        row.kind,
+        row.date,
+        { range: archiveRange, hotWords: archiveHotWords },
+      );
+    }
     const subKeywords =
       id.siteMode === "public" && id.user
         ? loadUserSubscriptions(id.user.id)
@@ -1784,7 +2056,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       created_at: row.created_at,
       pushed_at: row.pushed_at,
       text,
-      count: ids.length,
+      count: items.length,
       items: applyUserStates(
         items.map((r) => shape(r, subKeywords)),
         id.siteMode === "public" ? (id.user?.id ?? null) : null,
@@ -1808,24 +2080,26 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   function upsertUserState(
     userId: number,
     itemId: number,
-    patch: { hidden?: boolean; starred?: boolean; read?: boolean },
+    patch: { hidden?: boolean; starred?: boolean; liked?: boolean; read?: boolean },
   ): void {
     const now = new Date().toISOString();
-    const cur = get<{ hidden: number; starred: number; read_at: string | null }>(
-      "SELECT hidden, starred, read_at FROM user_item_states WHERE user_id = ? AND item_id = ?",
+    const cur = get<{ hidden: number; starred: number; liked: number; read_at: string | null }>(
+      "SELECT hidden, starred, liked, read_at FROM user_item_states WHERE user_id = ? AND item_id = ?",
       userId,
       itemId,
     );
     const hidden = patch.hidden ?? (cur?.hidden === 1);
     const starred = patch.starred ?? (cur?.starred === 1);
+    const liked = patch.liked !== undefined ? patch.liked : cur?.liked === 1;
     const readAt = patch.read === undefined ? (cur?.read_at ?? null) : patch.read ? now : null;
     run(
-      "INSERT INTO user_item_states (user_id, item_id, hidden, starred, read_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) " +
-        "ON CONFLICT(user_id, item_id) DO UPDATE SET hidden = excluded.hidden, starred = excluded.starred, read_at = excluded.read_at, updated_at = excluded.updated_at",
+      "INSERT INTO user_item_states (user_id, item_id, hidden, starred, liked, read_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(user_id, item_id) DO UPDATE SET hidden = excluded.hidden, starred = excluded.starred, liked = excluded.liked, read_at = excluded.read_at, updated_at = excluded.updated_at",
       userId,
       itemId,
       hidden ? 1 : 0,
       starred ? 1 : 0,
+      liked ? 1 : 0,
       readAt,
       now,
     );
@@ -1835,9 +2109,10 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const userId = currentUserId(c);
     const itemId = Number(c.req.param("id"));
     if (!Number.isFinite(itemId)) return c.json({ error: "bad id" }, 400);
-    const body = (await c.req.json().catch(() => ({}))) as { starred?: boolean; status?: string; read?: boolean };
-    const patch: { hidden?: boolean; starred?: boolean; read?: boolean } = {};
+    const body = (await c.req.json().catch(() => ({}))) as { starred?: boolean; liked?: boolean; status?: string; read?: boolean };
+    const patch: { hidden?: boolean; starred?: boolean; liked?: boolean; read?: boolean } = {};
     if (typeof body.starred === "boolean") patch.starred = body.starred;
+    if (typeof body.liked === "boolean") patch.liked = body.liked;
     if (typeof body.read === "boolean") patch.read = body.read;
     if (body.status === "ignored") patch.hidden = true;
     else if (body.status === "active") patch.hidden = false;
@@ -1858,6 +2133,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     for (const itemId of ids) {
       if (body.action === "read") upsertUserState(userId, itemId, { read: true });
       else if (body.action === "unread") upsertUserState(userId, itemId, { read: false });
+      else if (body.action === "like") upsertUserState(userId, itemId, { liked: true });
+      else if (body.action === "unlike") upsertUserState(userId, itemId, { liked: false });
       else if (body.action === "ignore") upsertUserState(userId, itemId, { hidden: true });
       else if (body.action === "restore") upsertUserState(userId, itemId, { hidden: false });
       else return c.json({ error: "unsupported action" }, 400);
@@ -2233,8 +2510,10 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   ): RssItem[] {
     const { where, params } = buildItemsQuery({ ...q, status: q.status ?? "active" }, rules, false, scope);
     const clause = where.length ? "WHERE " + where.join(" AND ") : "";
+    // 不选 content：RSS 的 description 只用 summary（见 rss.ts 的 describe），
+    // 整篇正文（最多 12KB/条 × 200 条）既进了 ETag 的 SHA-256，也是纯浪费的 IO。
     return all<RssItem>(
-      "SELECT id, source_id, title, url, summary, content, category, kind, score, price, is_free, obtain, codes, " +
+      "SELECT id, source_id, title, url, summary, category, kind, score, price, is_free, obtain, codes, " +
         "published_at, first_seen_at, expires_at, image_url, ai FROM items " + clause +
         " ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT ?",
       ...params,
@@ -2291,7 +2570,9 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const q = c.req.query();
     const limit = Math.min(Math.max(Number(q.limit ?? 50), 1), 100);
     const rules = loadActiveBlockRules();
-    const items = rssQuery(q, rules, { userId: null, publicMode: false }, limit);
+    // 公开 Feed 一律按**游客**口径取数：公开站隐藏版权敏感分类（guestHiddenClause），
+    // 自建站没有游客概念，同一行代码自动退化成原来的行为。ETag/缓存头也按公开内容缓存。
+    const items = rssQuery(q, rules, { userId: null, publicMode: siteMode === "public" }, limit);
     const qs = new URLSearchParams(q as Record<string, string>).toString();
     return sendFeed(
       c,
@@ -2458,6 +2739,9 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const limit = Math.min(Math.max(Number(q.limit ?? 50), 1), 100);
     const cfg = getUserPushConfig(user.id);
     const rules = loadUserBlockRules(user.id, cfg.useGlobalBlocks);
+    // 个人 token 是「这个账号」的视角，不是游客：GUEST_HIDDEN_CATEGORIES 只拦未登录访客，
+    // 所以这里 userId = 用户 → guestHiddenClause 返回 null，与登录态 /api/items 的可见范围一致
+    // （个人稿/推送也可能引用 pan/course 的条目，登录用户看得到）。
     let items = rssQuery(q, rules, { userId: user.id, publicMode: true }, mode === "feed" ? limit : 200);
 
     if (mode === "push") {

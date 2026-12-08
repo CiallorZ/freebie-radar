@@ -2,7 +2,7 @@ import type { Source } from "../types.ts";
 import { dateLocale, t } from "./i18n.ts";
 
 /**
- * 分类 / 形态 / 获取方式 / 频道的定义全部来自 shared/taxonomy.ts（服务端同一份），
+ * 分类 / 形态 / 获取方式来自 shared/taxonomy.ts，频道来自 shared/channels.ts（服务端同一份），
  * 前端只做转发，避免主页、推送规则、数据源运维三处的分类表各写各的。
  */
 export {
@@ -11,21 +11,30 @@ export {
   CATEGORY_DESC,
   CATEGORY_GROUPS,
   NEWS_CATEGORY_LABEL,
-  FREEBIE_CATEGORY_KEYS,
-  CHANNELS,
   KIND_LABEL,
   KIND_ORDER,
   OBTAIN_LABEL,
   OBTAIN_HINT,
   OBTAIN_ORDER,
-  categoriesForPreset,
-  channelExcluded,
   categoryLabel,
-  categoryLabelForPreset,
   categoryLabelForKind,
   categoryOptionGroups,
   isCategory,
 } from "../../../shared/taxonomy.ts";
+
+/** 频道（可配置）来自 shared/channels.ts；前端只转发，口径由服务端同一份函数推导。 */
+export {
+  DEFAULT_CHANNELS,
+  FIXED_VIEW_KEYS,
+  FREEBIE_CATEGORY_KEYS,
+  categoriesForPreset,
+  channelEditingAllowed,
+  channelExcluded,
+  channelQueryDefaults,
+  categoryLabelForPreset,
+  visibleChannels,
+} from "../../../shared/channels.ts";
+export type { ChannelConfig, ChannelLabelStyle, ChannelLoadStatus } from "../../../shared/channels.ts";
 
 export type SourceGroupKey = "news" | "community" | "game" | "software" | "deals";
 

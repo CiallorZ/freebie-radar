@@ -1,4 +1,4 @@
-import { all, get, run } from "./db.ts";
+import { all, get, run, tx } from "./db.ts";
 import { calibrateScoreByObtain } from "./enrich/alias.ts";
 import { demoteEditorialGoods, demoteOfflineCategory, enforceFreebieEvidence, enrichItem, FREEBIE_ONLY_SOURCES, isCategory, resolveKind, type ContentKind } from "./enrich/index.ts";
 import { guessObtain } from "./enrich/obtain.ts";
@@ -7,6 +7,7 @@ import { extractPrice } from "./enrich/pricing.ts";
 import { aiQueueStats } from "./enrich/ai-queue.ts";
 import { getSourceHints, applyManualClassification, getManualClassification } from "./source-settings.ts";
 import { categoryForSource } from "../shared/source-classification.ts";
+import { saveClassificationAudit, type ClassificationAuditSample } from "./classification-settings.ts";
 import { isSharedResource } from "./enrich/evidence.ts";
 import { finishAiJob, getAiTelemetry, recordAiBatch, startAiJob } from "./enrich/ai-telemetry.ts";
 import { aiDedupDegradation, aiDedupStats, dedupeKeptItemsWithAi } from "./enrich/ai-dedup.ts";
@@ -19,6 +20,7 @@ import {
   reviewItems,
   saveAiSettings,
   testAiConnection,
+  listAvailableModels,
   type AiSettings,
 } from "./enrich/ai-settings.ts";
 
@@ -350,17 +352,34 @@ if (!v.keep) rejected += 1;
 /**
  * 零 Token 存量分类重整：用最新关键词规则重算 active 条目的 category（以及未 AI 审核条目的 kind / obtain）。
  * scope = "other"：仅挽救落入 other/null 的条目；scope = "all"：全量 active 按新规则刷新（已 AI 审核的只刷新 category=other 的漏网条目）。
+ *
+ * 分批可续跑：一次只处理 `batchSize` 行（按 id 倒序，`afterId` 作游标），返回 `hasMore` 与 `nextAfterId`。
+ * 以前是 `LIMIT 6000` 一把梭 + 调用方包一个大事务：6000 行以后永远不会被重判、也看不出被截断，
+ * 长事务还一直握着写锁（采集进程 busy_timeout=20s 会直接失败）。现在每批一个事务。
  */
-export function reclassifyStoredItems(scope: "other" | "all" = "other", options: { dryRun?: boolean; sourceId?: string; itemId?: number; forceAutomatic?: boolean } = {}): {
+export function reclassifyStoredItems(scope: "other" | "all" = "other", options: { dryRun?: boolean; sourceId?: string; itemId?: number; forceAutomatic?: boolean; afterId?: number; batchSize?: number } = {}): {
   scanned: number;
   updated: number;
   movedFromOther: number;
   scope: "other" | "all";
   dryRun: boolean;
   rerouted: number;
+  hasMore: boolean;
+  nextAfterId: number | null;
   samples: { id: number; title: string; sourceId: string; fromKind: string | null; toKind: string | null; fromCategory: string | null; toCategory: string | null }[];
 } {
   const cond = scope === "other" ? "status = 'active' AND (category = 'other' OR category IS NULL)" : "status = 'active'";
+  // 游标分页：id 倒序 + `id < afterId`，一次一批；不再 `LIMIT 6000` 一把梭（6000 行以后永远重判不到）
+  const batchSize = Math.min(Math.max(Math.round(options.batchSize ?? 500), 1), 2000);
+  const cursor = options.itemId === undefined && typeof options.afterId === "number" && Number.isFinite(options.afterId)
+    ? Math.floor(options.afterId)
+    : null;
+  const where = [
+    options.itemId ? "1=1" : cond,
+    options.sourceId ? "source_id = ?" : null,
+    options.itemId ? "id = ?" : null,
+    cursor !== null ? "id < ?" : null,
+  ].filter((part): part is string => part !== null).join(" AND ");
   const rows = all<{
     id: number;
     source_id: string;
@@ -383,11 +402,15 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
     is_free: number;
   }>(
     `SELECT id, source_id, external_id, url, title, summary, SUBSTR(content,1,12000) AS content, category, kind, obtain, ai_keep, ai_quality, ai, score, base_score, price, is_free, published_at, expires_at
-       FROM items WHERE ${options.itemId ? "1=1" : cond}${options.sourceId ? " AND source_id = ?" : ""}${options.itemId ? " AND id = ?" : ""} ORDER BY id DESC LIMIT 6000`,
+       FROM items WHERE ${where} ORDER BY id DESC LIMIT ?`,
     ...(options.sourceId ? [options.sourceId] : []),
     ...(options.itemId ? [options.itemId] : []),
+    ...(cursor !== null ? [cursor] : []),
+    batchSize,
   );
 
+  /** 本批待写入的 UPDATE 参数，dryRun 时永远为空（只统计不写库）。 */
+  const pendingWrites: Array<Array<string | number | null>> = [];
   let updated = 0;
   let movedFromOther = 0;
   let rerouted = 0;
@@ -501,8 +524,8 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
           });
         } catch { /* preserve malformed legacy AI */ }
       }
-      if (!options.dryRun) run(
-        "UPDATE items SET category = ?, kind = ?, obtain = ?, base_score = ?, score = ?, ai = ?, price = ?, is_free = ? WHERE id = ?",
+      // 写入攒到批末一次性落库：每批一个事务，不再让调用方套一个跨全表的长事务（那会一直握着写锁）
+      if (!options.dryRun) pendingWrites.push([
         nextCat,
         nextKind,
         nextObtain,
@@ -512,16 +535,105 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
         e.price,
         e.isFree ? 1 : 0,
         r.id,
-      );
+      ]);
       updated += 1;
       if ((r.category === "other" || !r.category) && nextCat !== "other") {
         movedFromOther += 1;
       }
     }
   }
-  return { scanned: rows.length, updated, movedFromOther, scope, dryRun: Boolean(options.dryRun), rerouted, samples };
+  if (pendingWrites.length) {
+    tx(() => {
+      for (const write of pendingWrites) {
+        run(
+          "UPDATE items SET category = ?, kind = ?, obtain = ?, base_score = ?, score = ?, ai = ?, price = ?, is_free = ? WHERE id = ?",
+          ...write,
+        );
+      }
+    });
+  }
+  const lastId = rows.length ? rows[rows.length - 1]!.id : null;
+  return {
+    scanned: rows.length,
+    updated,
+    movedFromOther,
+    scope,
+    dryRun: Boolean(options.dryRun),
+    rerouted,
+    samples,
+    hasMore: rows.length === batchSize,
+    nextAfterId: rows.length === batchSize && lastId !== null ? lastId : null,
+  };
 }
 
-export { publicAiSettings, saveAiSettings, testAiConnection, DEFAULT_PROMPT, aiReady, getAiSettings, feedbackStats };
+/** 审计每批的行数：500 行 ≈ 一次几百毫秒的同步计算，批间让出事件循环，其它请求能插进来。 */
+export const AUDIT_BATCH_SIZE = 500;
+
+type AuditRunState = { startedAt: string; scanned: number; batches: number };
+
+/** 当前是否有审计在跑（面板据此显示进度并轮询）。null = 空闲。 */
+let auditRun: AuditRunState | null = null;
+
+export function classificationAuditState(): AuditRunState | null {
+  return auditRun ? { ...auditRun } : null;
+}
+
+/**
+ * 后台全量审计（dryRun）：分批扫描，每批之间 `setImmediate` 让出事件循环，
+ * 完成后把结果写进 settings 的快照行。任何请求都不再同步跑这件事——
+ * 以前 GET /api/admin/classification 直接在这里同步算 6000 行（还带 SUBSTR(content,12000)），
+ * 单线程事件循环被占满，同机所有请求一起排队（这就是「切页卡 10 秒」最像的根因）。
+ */
+export async function runClassificationAudit(): Promise<void> {
+  if (auditRun) return;
+  const startedAt = new Date().toISOString();
+  const startedMs = Date.now();
+  auditRun = { startedAt, scanned: 0, batches: 0 };
+  let scanned = 0;
+  let updated = 0;
+  let movedFromOther = 0;
+  let rerouted = 0;
+  let batches = 0;
+  const samples: ClassificationAuditSample[] = [];
+  const finish = (error?: string) => {
+    saveClassificationAudit({
+      generatedAt: new Date().toISOString(),
+      scanned,
+      updated,
+      movedFromOther,
+      rerouted,
+      batches,
+      durationMs: Date.now() - startedMs,
+      samples,
+      ...(error ? { error } : {}),
+    });
+  };
+  try {
+    let afterId: number | undefined;
+    for (;;) {
+      const batch = reclassifyStoredItems("all", { dryRun: true, afterId, batchSize: AUDIT_BATCH_SIZE });
+      scanned += batch.scanned;
+      updated += batch.updated;
+      movedFromOther += batch.movedFromOther;
+      rerouted += batch.rerouted;
+      for (const sample of batch.samples) if (samples.length < 30) samples.push(sample);
+      batches += 1;
+      auditRun = { startedAt, scanned, batches };
+      if (!batch.hasMore) break;
+      if (batch.nextAfterId === null) break;
+      afterId = batch.nextAfterId;
+      // 让出事件循环：批量之间的间隔是其它请求（切页、采集回写）能拿到 CPU 的唯一机会
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    finish();
+  } catch (err) {
+    // 失败也要留快照（带 error），否则面板会一直显示「尚未审计」，失败原因彻底看不到
+    finish(err instanceof Error ? err.message : String(err));
+  } finally {
+    auditRun = null;
+  }
+}
+
+export { publicAiSettings, saveAiSettings, testAiConnection, listAvailableModels, DEFAULT_PROMPT, aiReady, getAiSettings, feedbackStats };
 export { aiDedupStats as aiDedupClusterStats, runAiDedupBackfill } from "./enrich/ai-dedup.ts";
 export type { AiSettings };

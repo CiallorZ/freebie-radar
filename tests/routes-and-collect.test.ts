@@ -542,7 +542,10 @@ test("GET /api/items 全分类 48h 窗口跨源折叠：cloud 分类同标题合
   assert.equal(relJson.items[0]!.source_id, "tg-cn-deals");
 });
 
-test("E8：/api/items/:id/related 不回传全文 content，详情接口仍回传全文", async () => {
+// E8（2026-12-08 跟进上游 v1.5.0）：related 在 selfhost 单机模式下回传整行（含正文，
+// 详情抽屉的上下文）；公开站游客仍只拿列表字段——那条口径由 tests/security.test.ts 的
+// 「游客可见性：/api/items/:id/related 不能拿隐藏分类，也不带正文」锁住。
+test("E8：/api/items/:id/related（selfhost）与详情接口都回传全文", async () => {
   run("DELETE FROM items");
   const nowIso = new Date().toISOString();
   const longContent = "正文全文。".repeat(500);
@@ -560,7 +563,7 @@ test("E8：/api/items/:id/related 不回传全文 content，详情接口仍回�
   const relRes = await app.request(`/api/items/${main.id}/related`);
   const relJson = (await relRes.json()) as { items: Array<Record<string, unknown>> };
   assert.equal(relJson.items.length, 1);
-  assert.equal("content" in relJson.items[0]!, false);
+  assert.ok((relJson.items[0]! as { content?: string }).content?.includes("正文全文"));
   assert.equal("raw" in relJson.items[0]!, false);
   const detailRes = await app.request(`/api/items/${main.id}`);
   const detailJson = (await detailRes.json()) as { content: string | null };
@@ -858,6 +861,29 @@ test("封面图提取与持久化：sanitizeImageUrl 过滤杂图、RSS 抽图�
   assert.equal(toolB?.image_url, "https://example.com/assets/tool-b.png");
 });
 
+
+test("AI 管理路由：非对象请求体回 400，不静默当成空配置去真跑一次", async () => {
+  for (const route of ["/api/ai/test", "/api/ai/models", "/api/ai/backfill", "/api/ai/reclassify", "/api/ai/dedup"]) {
+    for (const body of ['"x"', "null", "[1,2]", "123"]) {
+      const res = await app.request(route, { method: "POST", headers: { "content-type": "application/json" }, body });
+      assert.equal(res.status, 400, route + " body=" + body);
+      assert.match(((await res.json()) as { error: string }).error, /无效的请求体/);
+    }
+  }
+  // 不带 body 的语义按路由区分：
+  // - 探测必须显式给出目标地址，空 body 也回 400（否则会拿库里已保存的端点去外呼）
+  const modelsNoBody = await app.request("/api/ai/models", { method: "POST" });
+  assert.equal(modelsNoBody.status, 400, "探测不允许空 body");
+  assert.match(((await modelsNoBody.json()) as { error: string }).error, /无效的请求体/);
+  // - 其余接口允许空 body（用已保存配置跑）。reclassify 是零 Token 的，不会真的发请求。
+  const noBody = await app.request("/api/ai/reclassify", { method: "POST" });
+  assert.equal(noBody.status, 200);
+  // test/backfill/dedup 空 body 会真的调 AI 或跑任务，这里只断言「不被 400 挡掉」，
+  // 用已保存配置为空来保证它立刻返回而不是外呼。
+  const testNoBody = await app.request("/api/ai/test", { method: "POST" });
+  assert.equal(testNoBody.status, 200, "连通测试允许空 body（用已保存配置）");
+  assert.equal(((await testNoBody.json()) as { ok: boolean }).ok, false);
+});
 
 test("细粒度分类扩展、分频道统计 /api/stats 与零Token重分类 /api/ai/reclassify", async () => {
   const { enrichItem } = await import("../src/server/enrich/index.ts");
@@ -1199,5 +1225,131 @@ test("VPS Cookie 托管：支持 Header/JSON 解析、脱敏查询及触发 xhs-
     assert.match(expJson.error, /Cookie 已失效/);
   } finally {
     mockSrv.close();
+  }
+});
+
+/**
+ * selfhost（默认部署形态）没有游客概念：GUEST_HIDDEN_CATEGORIES 自动失效。
+ * 这条与 security.test.ts 的「游客可见性」互为对照——同一批请求在自建模式下行为必须与改动前一致。
+ */
+test("selfhost 模式：隐藏分类不影响 RSS / 日报 / 详情，详情仍带正文", async () => {
+  const selfhostStamp = new Date().toISOString();
+  const seed = (id: number, category: string, status: string, title: string) => run(
+    `INSERT INTO items(id,source_id,external_id,url,url_key,title,title_key,category,kind,score,is_free,obtain,status,content,summary,first_seen_at,last_seen_at,published_at)
+     VALUES(?,'test',?,?,?,?,?,?,'info',90,1,'free',?,?,?,?,?,?)`,
+    id, `selfhost-${id}`, `https://example.com/selfhost/${id}`, `example.com/selfhost/${id}`,
+    title, `selfhost-title-${id}`, category, status, "自建站正文".repeat(100), "摘要",
+    selfhostStamp, selfhostStamp, selfhostStamp,
+  );
+  seed(301, "pan", "active", "自建站网盘资源");
+  run(
+    "INSERT INTO digests(date,item_ids,payload,created_at) VALUES(?,?,?,?)",
+    "2026-02-02", JSON.stringify([301]), JSON.stringify({ text: "自建日报" }), selfhostStamp,
+  );
+
+  const rss = await (await app.request("/rss.xml?limit=100")).text();
+  assert.ok(rss.includes("自建站网盘资源"));
+  const digest = (await (await app.request("/api/digests/2026-02-02")).json()) as { items: { id: number; content?: string }[] };
+  assert.deepEqual(digest.items.map((item) => item.id), [301]);
+  assert.ok(digest.items[0]!.content && digest.items[0]!.content!.length > 0);
+  const detail = (await (await app.request("/api/items/301")).json()) as { content?: string };
+  assert.ok(detail.content && detail.content.length > 0);
+});
+
+/**
+ * 同一族的两条通道在自建站必须保持原样：related 能展开隐藏分类并带正文，日报候选也能进 pan 条目。
+ * 与 security.test.ts 里对应的游客断言互为对照。
+ */
+test("selfhost 模式：related 与日报候选仍包含隐藏分类（没有游客概念）", async () => {
+  const stamp2 = new Date().toISOString();
+  const seed = (id: number, title: string, titleKey: string, category: string) => run(
+    `INSERT INTO items(id,source_id,external_id,url,url_key,title,title_key,category,kind,score,is_free,obtain,status,ai_keep,ai,content,summary,first_seen_at,last_seen_at,published_at)
+     VALUES(?,'test',?,?,?,?,?,?,'freebie',95,1,'free','active',1,'{"keep":true}',?,?,?,?,?)`,
+    id, `selfhost2-${id}`, `https://example.com/selfhost2/${id}`, `example.com/selfhost2/${id}`,
+    title, titleKey, category, "自建站正文".repeat(100), "摘要",
+    stamp2, stamp2, stamp2,
+  );
+  seed(311, "自建站网盘资源：同一门网课（原帖）", "selfhost-pan-key", "pan");
+  seed(312, "免费领取软件授权（自建站）", "selfhost-soft-key", "software");
+  seed(313, "自建站网盘资源：同一门网课（转载）", "selfhost-pan-key", "pan");
+
+  const related = (await (await app.request("/api/items/311/related")).json()) as { items: { id: number; content?: string }[] };
+  const relatedIds = related.items.map((item) => item.id);
+  assert.ok(relatedIds.includes(313));
+  assert.ok(related.items.find((item) => item.id === 313)!.content?.length);
+
+  const { pickDaily, pickWeekly } = await import("../src/server/digest.ts");
+  const dailyIds = pickDaily(new Date(), 50).map((item) => item.id);
+  assert.ok(dailyIds.includes(311) && dailyIds.includes(312));
+  const weeklyIds = pickWeekly(new Date(), 50).map((item) => item.id);
+  assert.ok(weeklyIds.includes(311) && weeklyIds.includes(312));
+});
+
+/**
+ * B5：种子以前每次采集都 `DO UPDATE SET name=excluded.name`，管理员改的名字 ≤90s 就被改回；
+ * interval_sec / config 又只在「仍是旧版默认字符串」时才升级。
+ * 现在按种子指纹判断：name 永不覆盖，只有种子内容变了才覆盖 config / interval。
+ */
+test("B5：重新 seed 不覆盖管理员改名，只有种子变化才更新 config 与周期", async () => {
+  const { ensureSources } = await import("../src/server/collectors/index.ts");
+  const db = await import("../src/server/db.ts");
+  const base = {
+    id: "b5-seed",
+    name: "种子名 A",
+    kind: "rss",
+    intervalSec: 600,
+    config: { feeds: [{ id: "a", url: "https://example.com/a.xml" }] },
+  };
+  const row = () =>
+    db.get<{ name: string; interval_sec: number; config: string }>(
+      "SELECT name, interval_sec, config FROM sources WHERE id = 'b5-seed'",
+    )!;
+  /** 指纹账本单独一张表：删掉行 = 模拟迁移前的老库（没有记录）。 */
+  const storedHash = () =>
+    db.get<{ hash: string }>("SELECT hash FROM source_seed_versions WHERE source_id = 'b5-seed'")?.hash ?? null;
+
+  try {
+    ensureSources([base]);
+    assert.equal(row().name, "种子名 A");
+
+    // ① 管理员改名后重新 seed：名字必须是管理员的
+    const patch = await app.request("/api/sources/b5-seed", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "管理员改的名字" }),
+    });
+    assert.equal(patch.status, 200);
+    ensureSources([base]);
+    assert.equal(row().name, "管理员改的名字");
+
+    // ③ 种子没变：老库上的手工调整（周期 + config）不被覆盖
+    db.run(
+      "UPDATE sources SET interval_sec = 900, config = ? WHERE id = 'b5-seed'",
+      JSON.stringify({ feeds: [{ id: "hand", url: "https://example.com/hand.xml" }] }),
+    );
+    ensureSources([base]);
+    assert.equal(row().interval_sec, 900);
+    assert.match(row().config, /hand\.xml/);
+
+    // ② 种子内容变化：config 与周期跟到新种子（名字仍保留管理员的）
+    const next = { ...base, intervalSec: 120, config: { feeds: [{ id: "b", url: "https://example.com/b.xml" }] } };
+    ensureSources([next]);
+    assert.equal(row().interval_sec, 120);
+    assert.match(row().config, /b\.xml/);
+    assert.equal(row().name, "管理员改的名字");
+
+    // 老库语义：删掉指纹记录（等价于迁移前的库）时首轮只回填指纹、不动已有配置
+    db.run("UPDATE sources SET interval_sec = 777 WHERE id = 'b5-seed'");
+    db.run("DELETE FROM source_seed_versions WHERE source_id = 'b5-seed'");
+    ensureSources([next]);
+    assert.equal(row().interval_sec, 777);
+    assert.ok(storedHash());
+    // 回填之后指纹相同了，再跑一次也不动
+    db.run("UPDATE sources SET interval_sec = 888 WHERE id = 'b5-seed'");
+    ensureSources([next]);
+    assert.equal(row().interval_sec, 888);
+  } finally {
+    db.run("DELETE FROM sources WHERE id = 'b5-seed'");
+    db.run("DELETE FROM source_seed_versions WHERE source_id = 'b5-seed'");
   }
 });

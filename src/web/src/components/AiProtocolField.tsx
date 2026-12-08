@@ -16,9 +16,10 @@ export function AiProtocolField({ value, onChange }: {
       >
         <option value="">{t("默认（Chat Completions）")}</option>
         <option value="response">Responses</option>
+        <option value="anthropic">Anthropic Messages</option>
       </select>
       <span className="mt-1 block text-[11px] text-ink-500">
-        {t("留空沿用 /chat/completions；选择 Responses 使用 /responses。基础地址保留 /v1，不含接口路径。")}
+        {t("基础地址只填到 /v1，不含接口路径。Chat Completions 用 /chat/completions，Responses 用 /responses，Anthropic 用 /messages。")}
       </span>
     </label>
   );

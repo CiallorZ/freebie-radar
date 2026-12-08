@@ -13,6 +13,11 @@ type Preview = { ruleKind: string; finalKind: string; category: string; signals:
 export function ClassificationPanel({ sources, onChanged }: { sources: Source[]; onChanged: () => void }) {
   const [enabled, setEnabled] = useState(true);
   const [audit, setAudit] = useState<Audit | null>(null);
+  /** 快照状态：ok / stale（>24h）/ missing。面板据此说清「这是什么时候算的」。 */
+  const [auditState, setAuditState] = useState<"ok" | "stale" | "missing">("missing");
+  const [auditAgeMs, setAuditAgeMs] = useState<number | null>(null);
+  /** 后台审计进度：非 null 表示正在算（接口立刻返回，靠轮询看结果）。 */
+  const [auditRunning, setAuditRunning] = useState<{ startedAt: string; scanned: number } | null>(null);
   const [title, setTitle] = useState("全美航班停飞4小时，普通旅客当天实际遇到了什么");
   const [summary, setSummary] = useState("");
   const [sourceId, setSourceId] = useState("rss-smzdm");
@@ -22,13 +27,37 @@ export function ClassificationPanel({ sources, onChanged }: { sources: Source[];
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
-  const load = useCallback(async () => {
+  type Loaded = {
+    settings: { guardEnabled: boolean };
+    audit: Audit | null;
+    auditState: "ok" | "stale" | "missing";
+    auditAgeMs: number | null;
+    auditRunning: { startedAt: string; scanned: number } | null;
+  };
+  const applyLoaded = useCallback((data: Loaded) => {
+    setEnabled(data.settings.guardEnabled);
+    setAudit(data.audit);
+    setAuditState(data.auditState ?? "missing");
+    setAuditAgeMs(typeof data.auditAgeMs === "number" ? data.auditAgeMs : null);
+    setAuditRunning(data.auditRunning ?? null);
+  }, []);
+  const fetchSnapshot = useCallback(async () => {
     const response = await fetch("/api/admin/classification");
     if (!response.ok) throw new Error(t("无法读取分类设置，请重试"));
-    const data = await response.json() as { settings: { guardEnabled: boolean }; audit: Audit };
-    setEnabled(data.settings.guardEnabled); setAudit(data.audit);
+    return (await response.json()) as Loaded;
   }, []);
+  const load = useCallback(async () => { applyLoaded(await fetchSnapshot()); }, [applyLoaded, fetchSnapshot]);
   useEffect(() => { void load().catch((e: Error) => setError(e.message)); }, [load]);
+  /** 触发后台审计后轮询快照：审计在服务端按批跑，这里只等结果，不再让 GET 同步计算全表。 */
+  const startAudit = async () => {
+    await call("/api/admin/classification/audit", {});
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      const data = await fetchSnapshot();
+      applyLoaded(data);
+      if (!data.auditRunning) return;
+    }
+  };
   const perform = async (work: () => Promise<void>) => {
     setBusy(true); setError(""); setNotice("");
     try { await work(); } catch (e) { setError(e instanceof Error ? e.message : t("操作失败")); } finally { setBusy(false); }
@@ -52,16 +81,36 @@ export function ClassificationPanel({ sources, onChanged }: { sources: Source[];
     </div>
     {(error || notice) && <p role={error ? "alert" : "status"} className={"text-[12px] " + (error ? "text-alert" : "text-deal")}>{error || notice}</p>}
     <details className="rounded-lg border border-ink-200 bg-surface-hover p-3">
-      <summary className="cursor-pointer text-[12px] font-medium text-ink-700">{t("检查历史分类")}{audit ? t(" · 已扫描 {scanned} 条，{rerouted} 条分类待修正", { scanned: audit.scanned, rerouted: audit.rerouted }) : t(" · 载入中")}</summary>
+      <summary className="cursor-pointer text-[12px] font-medium text-ink-700">{t("检查历史分类")}
+        {auditRunning
+          ? t(" · 审计中，已扫描 {n} 条", { n: auditRunning.scanned })
+          : audit
+            ? t(" · 已扫描 {scanned} 条，{rerouted} 条分类待修正", { scanned: audit.scanned, rerouted: audit.rerouted }) +
+              (auditState === "stale" ? t(" · 快照已过期（约 {hours} 小时前）", { hours: Math.round((auditAgeMs ?? 0) / 3_600_000) }) : "")
+            : t(" · 尚未审计")}
+      </summary>
       <div className="mt-3 space-y-3">
-        <p className="text-[12px] text-ink-500">{t("检查最近最多 6000 条有效资源；修正分类并重算分数，不调用付费 AI、不触发推送、不改变收藏和隐藏状态。新规则无法保证零误判，请先查看样本。")}</p>
+        <p className="text-[12px] text-ink-500">{t("分批扫描全部有效资源；修正分类并重算分数，不调用付费 AI、不触发推送、不改变收藏和隐藏状态。新规则无法保证零误判，请先查看样本。")}</p>
         <div className="flex flex-wrap gap-2">
-          <button type="button" onClick={() => void perform(load)} className="inline-flex items-center gap-1 rounded-md border border-ink-200 bg-surface px-3 py-1.5 text-[12px]"><RefreshCw size={12} /> {t("重新检查")}</button>
+          <button type="button" disabled={auditRunning !== null} onClick={() => void perform(startAudit)} className="inline-flex items-center gap-1 rounded-md border border-ink-200 bg-surface px-3 py-1.5 text-[12px] disabled:opacity-50">
+            {auditRunning ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />} {auditRunning ? t("审计中…") : t("重新检查")}
+          </button>
           <button type="button" disabled={!audit?.rerouted} onClick={() => {
-            if (!window.confirm(t("按当前分类规则修正最近 6000 条资源？不会调用 AI 或推送。"))) return;
+            if (!window.confirm(t("按当前分类规则修正全部有效资源？不会调用 AI 或推送。"))) return;
             void perform(async () => {
-              const result = await call("/api/admin/classification/reclassify", {});
-              onChanged(); await load(); setNotice(t("已修正 {rerouted} 条分类，重算 {updated} 条分数", { rerouted: Number(result.rerouted ?? 0), updated: Number(result.updated ?? 0) }));
+              // 服务端一次只处理一批（默认 500 行）并返回 nextAfterId：这里按游标续跑，直到没有剩余
+              let afterId: number | undefined;
+              let rerouted = 0;
+              let updated = 0;
+              for (;;) {
+                const result = await call("/api/admin/classification/reclassify", { afterId });
+                rerouted += Number(result.rerouted ?? 0);
+                updated += Number(result.updated ?? 0);
+                const next = Number(result.nextAfterId ?? 0);
+                if (result.hasMore !== true || !next) break;
+                afterId = next;
+              }
+              onChanged(); await load(); setNotice(t("已修正 {rerouted} 条分类，重算 {updated} 条分数", { rerouted, updated }));
             });
           }} className="rounded-md bg-solid px-3 py-1.5 text-[12px] font-medium text-on-solid disabled:opacity-40">{t("修正历史误分（0 Token）")}</button>
         </div>

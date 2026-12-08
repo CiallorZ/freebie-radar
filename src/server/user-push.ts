@@ -1,12 +1,16 @@
 import { config } from "./config.ts";
-import { all, get, run } from "./db.ts";
+import { all, get, run, tx } from "./db.ts";
 import { decryptSecret, encryptSecret, maskBotToken } from "./crypto.ts";
-import { detectTelegramChatIds, sendTelegramWith, type DetectedChat } from "./telegram.ts";
+import { detectTelegramChatIds, isPermanentTelegramError, sendTelegramWith, type DetectedChat } from "./telegram.ts";
 import {
   DEFAULT_SETTINGS,
+  canEnterBatch,
+  checkPushFilter,
+  decide,
   getPushSettings,
   itemBlock,
   isQuietNow,
+  matchPushRoute,
   parseAiMeta,
   passesPushFilters,
   planInstant,
@@ -17,10 +21,9 @@ import {
 } from "./push.ts";
 import { isBlocked, type BlockRule } from "./enrich/blocklist.ts";
 import { TitleDeduper, type DedupeEntry } from "./enrich/index.ts";
-import { matchesEntryNoise } from "./enrich/ai.ts";
-import { URGENT, hasValueSignal } from "./enrich/noise.ts";
 import type { FreshItem } from "./collectors/index.ts";
 import { postWebhook as sendWebhook, validateWebhookUrl } from "./webhook.ts";
+import { buildCategoryMultipliers, reorderByPreference } from "./personalize.ts";
 
 /* ------------------------------------------------------------------ *
  * 个人推送配置
@@ -224,7 +227,18 @@ export function loadUserSubscriptions(userId: number): string[] {
  * 送达记录
  * ------------------------------------------------------------------ */
 
-type DeliveryStatus = "queued" | "sent" | "failed";
+/**
+ * 个人投递行的状态机：queued →（认领）sending → sent / failed，失败可退回 queued。
+ * `sending` 是认领态：行被这个状态占住，别的进程不会再选中它；进程崩溃留下的 `sending`
+ * 由 resetStaleDeliveryClaims 按租期复位。schema 里 status 只是 `TEXT NOT NULL`，没有 CHECK，不用改约束。
+ */
+type DeliveryStatus = "queued" | "sending" | "sent" | "failed";
+
+/** 认领租期：一次 sendMessage 有 15 秒超时，5 分钟足够兜住崩溃，又不至于卡住太久。 */
+const DELIVERY_CLAIM_TTL_MS = 5 * 60_000;
+
+/** 认领者标识：写进 user_push_delivery_claims 便于排查是谁拿着。 */
+const DELIVERY_CLAIM_OWNER = `pid-${process.pid}`;
 
 function recordDelivery(userId: number, itemId: number, status: DeliveryStatus, titleKey: string | null, reason: string, routeName: string | null): boolean {
   const now = new Date().toISOString();
@@ -255,6 +269,78 @@ function markSent(userId: number, itemIds: readonly number[]): void {
     ...itemIds,
   );
   run("UPDATE user_push_configs SET last_pushed_at = ? WHERE user_id = ?", now, userId);
+}
+
+/**
+ * 认领用的条件 UPDATE：只有 `status` 还是 queued 时才把它改成 sending，`changes === 1` 才算拿到。
+ * 导出是为了让测试能直接在同一张表上跑两条连接验证原子性（同 push.ts 的 PUSH_CLAIM_SQL）。
+ */
+export const DELIVERY_CLAIM_SQL = "UPDATE user_push_deliveries SET status = 'sending' WHERE id = ? AND status = 'queued'";
+
+/**
+ * 认领一批待投递行。返回真正拿到手的 delivery id。
+ *
+ * 为什么不能「SELECT 出来就直接发」：SELECT status='queued' 之后、发送之前没有任何中间态，
+ * 两个进程共库会各发一次；发送成功后、写 status='sent' 之前进程被杀，行还停在 queued，
+ * 下一轮整批重发。所以这里做两件事：
+ *   1. 回查当前状态：不是 queued（可能已经被上一轮/别的进程发完写成 sent、或正在 sending、或已 failed）就跳过；
+ *   2. 条件 UPDATE `WHERE id = ? AND status = 'queued'`，只有 changes === 1 才算拿到——
+ *      这是原子判定，另一个连接同时抢同一行时只会有一个拿到。
+ * 状态更新与认领时间写在同一事务里，外部要么看到「queued 且无认领」，要么看到「sending + 认领记录」。
+ */
+function claimDeliveries(rows: readonly { id: number }[]): number[] {
+  const claimed: number[] = [];
+  const now = new Date().toISOString();
+  for (const row of rows) {
+    const current = get<{ status: string }>("SELECT status FROM user_push_deliveries WHERE id = ?", row.id);
+    if (!current || current.status !== "queued") continue;
+    const won = tx(() => {
+      const res = run(DELIVERY_CLAIM_SQL, row.id);
+      if (Number(res.changes) !== 1) return false;
+      run(
+        `INSERT INTO user_push_delivery_claims (delivery_id, claimed_at, claimed_by) VALUES (?, ?, ?)
+         ON CONFLICT(delivery_id) DO UPDATE SET claimed_at = excluded.claimed_at, claimed_by = excluded.claimed_by`,
+        row.id,
+        now,
+        DELIVERY_CLAIM_OWNER,
+      );
+      return true;
+    });
+    if (won) claimed.push(row.id);
+  }
+  return claimed;
+}
+
+/** 放掉认领记录（发送成功 / 失败 / 被过滤掉之后都要放，否则要等租期）。 */
+function releaseDeliveryClaims(deliveryIds: readonly number[]): void {
+  if (!deliveryIds.length) return;
+  const ph = deliveryIds.map(() => "?").join(",");
+  run(`DELETE FROM user_push_delivery_claims WHERE delivery_id IN (${ph})`, ...deliveryIds);
+}
+
+/** 把认领过的行收敛到 queued / failed（成功走 markSent，顺带更新 last_pushed_at）。 */
+function settleDeliveries(deliveryIds: readonly number[], status: "queued" | "failed"): void {
+  if (!deliveryIds.length) return;
+  const ph = deliveryIds.map(() => "?").join(",");
+  run(`UPDATE user_push_deliveries SET status = ? WHERE id IN (${ph})`, status, ...deliveryIds);
+}
+
+/**
+ * 卡住的 `sending` 复位：进程在「发送成功」与「写 status='sent'」之间被杀，行会一直停在 sending。
+ * 超过租期的复位成 queued（推送语义 at-least-once：宁可重发一次也不静默丢）；没有认领记录的
+ * sending 行属于异常残留，一并复位。启动时与每轮冲刷前都调一次，两个进程共库时也能互相兜底。
+ */
+export function resetStaleDeliveryClaims(maxAgeMs = DELIVERY_CLAIM_TTL_MS): number {
+  const staleBefore = new Date(Date.now() - maxAgeMs).toISOString();
+  const res = run(
+    `UPDATE user_push_deliveries SET status = 'queued'
+      WHERE status = 'sending'
+        AND (id IN (SELECT delivery_id FROM user_push_delivery_claims WHERE claimed_at < ?)
+             OR id NOT IN (SELECT delivery_id FROM user_push_delivery_claims))`,
+    staleBefore,
+  );
+  run("DELETE FROM user_push_delivery_claims WHERE claimed_at < ?", staleBefore);
+  return Number(res.changes);
 }
 
 function sentLastHour(userId: number): number {
@@ -328,58 +414,13 @@ export function enabledUserPushCount(): number {
 }
 
 /* ------------------------------------------------------------------ *
- * 单用户判定（与全局 decide 同口径，但用个人设置与个人规则）
+ * 单用户订阅词匹配（路由与决策直接复用 push.ts 导出纯函数）
  * ------------------------------------------------------------------ */
-
-type UserDecision = { push: boolean; reason: string; urgent: boolean; route: PushRoute | null };
 
 function matchUserSubscriptions(item: { title: string; summary?: string | null }, keywords: string[]): string[] {
   if (!keywords.length) return [];
   const text = (item.title + " " + (item.summary ?? "")).toLowerCase();
   return keywords.filter((k) => text.includes(k.toLowerCase()));
-}
-
-function matchRoute(item: FreshItem & { sourceId: string }, routes: PushRoute[]): PushRoute | null {
-  const enabled = routes.filter((r) => r.enabled);
-  if (!enabled.length) return null;
-  const hay = (item.title + " " + (item.summary ?? "")).toLowerCase();
-  for (const r of enabled) {
-    if (r.kinds.length && !r.kinds.includes(item.kind ?? "freebie")) continue;
-    if (r.categories.length && !r.categories.includes(item.category ?? "")) continue;
-    if (r.obtainModes.length && !r.obtainModes.includes(item.obtain ?? "free")) continue;
-    if (r.keywords.length && !r.keywords.some((kw) => hay.includes(kw.toLowerCase()))) continue;
-    if (item.score < r.minScore) continue;
-    return r;
-  }
-  return null;
-}
-
-function decideForUser(item: FreshItem, s: PushSettings, subHits: string[], route: PushRoute | null): UserDecision {
-  if (matchesEntryNoise(item.title)) return { push: false, reason: "", urgent: false, route };
-  if (s.aiFallbackMode !== "ignore_ai" && (item.aiKeep === false || item.kind === "noise")) {
-    return { push: false, reason: "", urgent: false, route };
-  }
-  const routeTag = route ? `[${route.name}] ` : "";
-  if (route && !route.instant) return { push: false, reason: "", urgent: false, route };
-  if (s.prioritizeSubscribed && subHits.length > 0) {
-    return { push: true, reason: routeTag + "订阅命中：" + subHits.join("/"), urgent: true, route };
-  }
-  if (s.instantOnCodes && item.codes.length > 0) return { push: true, reason: routeTag + "含兑换码", urgent: true, route };
-  if (s.instantOnUrgent && URGENT.test(item.title) && item.score >= 40) {
-    return { push: true, reason: routeTag + "限量/限时", urgent: true, route };
-  }
-  const gate = route ? Math.max(s.instantScore, route.minScore) : s.instantScore;
-  if (item.score >= gate) return { push: true, reason: routeTag + "高分 " + Math.round(item.score), urgent: false, route };
-  return { push: false, reason: "", urgent: false, route };
-}
-
-function canBatchForUser(item: FreshItem, s: PushSettings, d: UserDecision): boolean {
-  if (matchesEntryNoise(item.title)) return false;
-  if (s.aiFallbackMode !== "ignore_ai" && (item.aiKeep === false || item.kind === "noise")) return false;
-  const hasSignal = item.aiKeep === true || hasValueSignal(item.title, item.kind);
-  if (!hasSignal && !d.push) return false;
-  const gate = d.route ? d.route.minScore : s.batchScore;
-  return item.score >= gate || d.push;
 }
 
 /* ------------------------------------------------------------------ *
@@ -483,16 +524,16 @@ async function dispatchForUser(user: ActiveUser, sourceId: string, fresh: FreshI
   for (const it of candidates) {
     if (deduper?.isDuplicate(it)) continue;
     const subHits = matchUserSubscriptions(it, subKeywords);
-    const route = hasRoutes ? matchRoute({ ...it, sourceId }, s.routes) : null;
+    const route = hasRoutes ? matchPushRoute(it, s.routes) : null;
     if (hasRoutes && !route) continue;
-    const d = decideForUser(it, s, subHits, route);
+    const d = decide(it, s, subHits, route);
     if (d.push && !quiet) {
       instant.push({ it, reason: d.reason, subHits, route });
       deduper?.markSeen(it);
       continue;
     }
     if (quiet && s.quietAction === "drop") continue;
-    if (canBatchForUser(it, s, d)) {
+    if (s.batchIntervalMin > 0 && canEnterBatch(it, s, d)) {
       batched.push({ it, reason: d.reason || (route ? `[${route.name}] ` : "") + "达到攒批高分", subHits, route });
       deduper?.markSeen(it);
     }
@@ -511,8 +552,10 @@ async function dispatchForUser(user: ActiveUser, sourceId: string, fresh: FreshI
   const plan = planInstant(instant.length, s, used);
   const picked = instant.slice(0, plan.send);
   const overflow = instant.slice(plan.send);
-  for (const o of overflow) {
-    recordDelivery(user.userId, o.it.id, "queued", null, o.reason, o.route?.name ?? null);
+  if (s.batchIntervalMin > 0) {
+    for (const o of overflow) {
+      recordDelivery(user.userId, o.it.id, "queued", null, o.reason, o.route?.name ?? null);
+    }
   }
 
   let sent = 0;
@@ -539,6 +582,13 @@ async function dispatchForUser(user: ActiveUser, sourceId: string, fresh: FreshI
  * ------------------------------------------------------------------ */
 
 export async function flushUserBatches(force = false, userId?: number): Promise<number> {
+  // 每轮先兜一次崩溃残留：两个进程共库时，A 崩了留下的 sending 要能被 B 捞回来
+  try {
+    const revived = resetStaleDeliveryClaims();
+    if (revived) console.log(`[user-push] ${revived} 条卡住的 sending 投递已复位成 queued`);
+  } catch (err) {
+    console.error("[user-push] 复位 sending 投递失败:", err instanceof Error ? err.message : err);
+  }
   const users = activeUsers(userId);
   if (!users.length) return 0;
   let total = 0;
@@ -587,6 +637,28 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
   );
   if (!rows.length) return 0;
 
+  // 认领：只有拿到 changes === 1 的行才归本次发送。抢不到的行可能正被别的进程发送、
+  // 或者上一轮已经发完写成 sent（回查时已跳过）——它们保持原样，这里一律不碰。
+  const claimedIds = claimDeliveries(rows);
+  if (!claimedIds.length) return 0;
+  const claimedSet = new Set(claimedIds);
+  const mine = rows.filter((row) => claimedSet.has(row.id));
+  try {
+    return await deliverClaimedUserBatch(user, s, mine);
+  } finally {
+    // 兜底：任何没走到 sent/failed 的认领都要放掉，否则要等一个租期
+    releaseDeliveryClaims(claimedIds);
+  }
+}
+
+/** 认领之后的部分：二次回查 → 渲染 → 发送 → 收敛状态。认领由调用方 finally 负责释放。 */
+async function deliverClaimedUserBatch(
+  user: ActiveUser,
+  s: PushSettings,
+  rows: readonly { id: number; item_id: number; reason: string | null; route_name: string | null }[],
+): Promise<number> {
+  if (!rows.length) return 0;
+
   const ids = rows.map((r) => r.item_id);
   const ph = ids.map(() => "?").join(",");
   const dbRows = all<{
@@ -623,7 +695,8 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
   const hasRoutes = s.routes?.some((r) => r.enabled);
 
   // 二次回查：队列等待期间被关闭 / 加了屏蔽词 / AI 改判的，一律不发
-  const picked: { row: (typeof dbRows)[number]; item: FreshItem; subHits: string[]; route: PushRoute | null; reason: string }[] = [];
+  // deliveryId 一定要带上：后面收敛状态、判断「哪些被过滤掉」靠的是投递行 id，不是 item id
+  const picked: { deliveryId: number; row: (typeof dbRows)[number]; item: FreshItem; subHits: string[]; route: PushRoute | null; reason: string }[] = [];
   for (const q of rows) {
     const r = byId.get(q.item_id);
     if (!r || r.status !== "active" || hidden.has(r.id)) continue;
@@ -655,21 +728,15 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
     };
     if (!passesPushFilters({ ...item, sourceId: r.source_id }, s)) continue;
     const subHits = matchUserSubscriptions(item, subKeywords);
-    const route = hasRoutes ? matchRoute({ ...item, sourceId: r.source_id }, s.routes) : null;
+    const route = hasRoutes ? matchPushRoute(item, s.routes) : null;
     if (hasRoutes && !route) continue;
-    picked.push({ row: r, item, subHits, route, reason: q.reason ?? "攒批汇总" });
+    picked.push({ deliveryId: q.id, row: r, item, subHits, route, reason: q.reason ?? "攒批汇总" });
   }
-  const pickedIds = new Set(picked.map((p) => p.item.id));
-  for (const q of rows) {
-    if (!pickedIds.has(q.item_id)) run("UPDATE user_push_deliveries SET status = 'failed' WHERE id = ?", q.id);
-  }
-  if (!picked.length) {
-    // 全被过滤掉：标记为 failed，避免永远卡在队列里
-    for (const q of rows) {
-      run("UPDATE user_push_deliveries SET status = 'failed' WHERE id = ?", q.id);
-    }
-    return 0;
-  }
+  const pickedIds = new Set(picked.map((p) => p.deliveryId));
+  const filteredOut = rows.filter((q) => !pickedIds.has(q.id)).map((q) => q.id);
+  // 被二次回查挡掉的直接标 failed：留在队列里只会每轮重查一遍，永远不会发出去
+  if (filteredOut.length) settleDeliveries(filteredOut, "failed");
+  if (!picked.length) return 0;
 
   const header = picked[0]!.route?.header ?? s.customHeader ?? "📦 资源雷达 · 攒批汇总";
   const lines: string[] = [`${header}（${picked.length} 条）`];
@@ -681,6 +748,7 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
 
   try {
     await sendToUser(user, text);
+    // 成功：markSent 顺带更新 last_pushed_at；认领记录由 flushOneUser 的 finally 统一释放
     markSent(user.userId, picked.map((p) => p.item.id));
     logUserPush(user.userId, "batch", picked.map((p) => p.item.id), text, true, null, null);
     run("UPDATE user_push_configs SET last_flush_at = ? WHERE user_id = ?", new Date().toISOString(), user.userId);
@@ -689,6 +757,11 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     logUserPush(user.userId, "batch", picked.map((p) => p.item.id), text, false, msg, null);
+    // 4xx（bot 被踢 / chat_id 错 / 文本超限）退多少轮都一样，直接 failed；
+    // 网络与 5xx 退回 queued，下一轮继续试（沿用这里「失败就留着」的语义）。
+    const permanent = isPermanentTelegramError(err);
+    settleDeliveries(picked.map((p) => p.deliveryId), permanent ? "failed" : "queued");
+    if (permanent) console.warn(`[user-push] 用户 ${user.userId} 命中永久失败（4xx，不再重试）: ${msg}`);
     return 0;
   }
 }
@@ -723,41 +796,43 @@ export async function pushUserDaily(): Promise<number> {
   return sent;
 }
 
-async function sendDailyDigest(user: ActiveUser): Promise<number> {
+/** 个人日报候选行：SQL 只按分数召回，偏好重排与个人过滤都发生在这一层。 */
+export type DailyDigestRow = {
+  id: number;
+  source_id: string;
+  title: string;
+  summary: string | null;
+  url: string;
+  category: string | null;
+  kind: string | null;
+  score: number;
+  codes: string;
+  price: number | null;
+  is_free: number;
+  obtain: string | null;
+  expires_at: string | null;
+  published_at: string | null;
+  ai: string | null;
+  canonical_id: number | null;
+};
+
+/**
+ * 个人日报选条：候选集先按个人偏好重排，再走原有的隐藏 / 屏蔽 / 推送过滤，
+ * 最后按原有上限截取。没有偏好时 reorderByPreference 原样返回，结果与改动前逐条一致；
+ * 重排不增删条目，block 与隐藏条目仍然在过滤阶段被丢弃。
+ */
+export function selectDailyDigestItems(
+  user: Pick<ActiveUser, "userId" | "settings" | "useGlobalBlocks">,
+  rows: readonly DailyDigestRow[],
+  budget: number,
+): { row: DailyDigestRow; item: FreshItem; subHits: string[] }[] {
   const s = user.settings;
-  const budget = Math.max(0, s.maxPerHour - sentLastHour(user.userId));
-  if (!s.enabled || !budget) return 0;
-  const since = new Date(Date.now() - 24 * 3_600_000).toISOString();
-  const rows = all<{
-    id: number;
-    source_id: string;
-    title: string;
-    summary: string | null;
-    url: string;
-    category: string | null;
-    kind: string | null;
-    score: number;
-    codes: string;
-    price: number | null;
-    is_free: number;
-    obtain: string | null;
-    expires_at: string | null;
-    published_at: string | null;
-    ai: string | null;
-    canonical_id: number | null;
-  }>(
-    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain,
-            expires_at, published_at, ai, canonical_id
-       FROM items
-      WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ?
-      ORDER BY score DESC LIMIT 120`,
-    since,
-  );
+  const ordered = reorderByPreference(rows, buildCategoryMultipliers(user.userId), (row) => row);
   const rules = loadUserBlockRules(user.userId, user.useGlobalBlocks);
   const subKeywords = loadUserSubscriptions(user.userId);
   const hidden = new Set(all<{ item_id: number }>("SELECT item_id FROM user_item_states WHERE user_id = ? AND hidden = 1", user.userId).map((r) => r.item_id));
-  const items: { row: (typeof rows)[number]; item: FreshItem; subHits: string[] }[] = [];
-  for (const r of rows) {
+  const items: { row: DailyDigestRow; item: FreshItem; subHits: string[] }[] = [];
+  for (const r of ordered) {
     if (hidden.has(r.id)) continue;
     if (isBlocked(r, rules)) continue;
     let codes: string[] = [];
@@ -789,6 +864,23 @@ async function sendDailyDigest(user: ActiveUser): Promise<number> {
     items.push({ row: r, item, subHits: matchUserSubscriptions(item, subKeywords) });
     if (items.length >= Math.min(12, budget)) break;
   }
+  return items;
+}
+
+async function sendDailyDigest(user: ActiveUser): Promise<number> {
+  const s = user.settings;
+  const budget = Math.max(0, s.maxPerHour - sentLastHour(user.userId));
+  if (!s.enabled || !budget) return 0;
+  const since = new Date(Date.now() - 24 * 3_600_000).toISOString();
+  const rows = all<DailyDigestRow>(
+    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain,
+            expires_at, published_at, ai, canonical_id
+       FROM items
+      WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ?
+      ORDER BY score DESC LIMIT 120`,
+    since,
+  );
+  const items = selectDailyDigestItems(user, rows, budget);
   if (!items.length) return 0;
   const lines = [`📰 资源雷达 · 个人日报（${new Date().toISOString().slice(0, 10)}，${items.length} 条）`];
   items.forEach((p, i) => {
@@ -815,6 +907,13 @@ let userSchedulerStarted = false;
 
 export function startUserPushScheduler(): void {
   userSchedulerStarted = true;
+  // 启动先复位上一次进程崩溃留下的 sending 行，否则它们会一直卡着直到下一次冲刷顺带处理
+  try {
+    const revived = resetStaleDeliveryClaims();
+    if (revived) console.log(`[user-push] ${revived} 条卡住的 sending 投递已复位成 queued`);
+  } catch (err) {
+    console.error("[user-push] 复位 sending 投递失败:", err instanceof Error ? err.message : err);
+  }
   scheduleUserFlush();
 }
 
@@ -946,7 +1045,21 @@ export function previewUserPush(userId: number, limit = 6): {
        ) ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT 180`,
     userId,
   );
-  const rejectedBy: Record<string, number> = {};
+  const rejectedBy: Record<string, number> = {
+    hidden: 0,
+    blocked: 0,
+    duplicate: 0,
+    stale: 0,
+    source: 0,
+    lang: 0,
+    kind: 0,
+    category: 0,
+    price: 0,
+    ai: 0,
+    obtain: 0,
+    route: 0,
+    lowScore: 0,
+  };
   const instant: string[] = [];
   const batch: string[] = [];
   let matched = 0;
@@ -990,7 +1103,7 @@ export function previewUserPush(userId: number, limit = 6): {
       summary: r.summary,
       canonicalId: r.canonical_id,
     };
-    const reason = checkReason({ ...item, sourceId: r.source_id }, s);
+    const reason = checkPushFilter({ ...item, sourceId: r.source_id }, s);
     if (reason) {
       rejectedBy[reason] = (rejectedBy[reason] ?? 0) + 1;
       continue;
@@ -999,15 +1112,20 @@ export function previewUserPush(userId: number, limit = 6): {
       rejectedBy.duplicate = (rejectedBy.duplicate ?? 0) + 1;
       continue;
     }
-    deduper?.markSeen({ title: item.title, canonicalId: item.canonicalId ?? null });
     matched += 1;
     const subHits = matchUserSubscriptions(item, subKeywords);
-    const route = hasRoutes ? matchRoute({ ...item, sourceId: r.source_id }, s.routes) : null;
+    const route = hasRoutes ? matchPushRoute(item, s.routes) : null;
     if (hasRoutes && !route) { rejectedBy.route = (rejectedBy.route ?? 0) + 1; continue; }
-    const d = decideForUser(item, s, subHits, route);
+    const d = decide(item, s, subHits, route);
+    const batchable = s.batchIntervalMin > 0 && canEnterBatch(item, s, d);
+    if (!d.push && !batchable) {
+      rejectedBy.lowScore = (rejectedBy.lowScore ?? 0) + 1;
+      continue;
+    }
+    deduper?.markSeen({ title: item.title, canonicalId: item.canonicalId ?? null });
     const line = `[${sourceLabel(r.source_id)}] ${r.title.slice(0, 60)} · ${Math.round(r.score)} 分`;
     if (d.push) instant.push(line);
-    else if (canBatchForUser(item, s, d)) batch.push(line);
+    else batch.push(line);
   }
   const used = sentLastHour(userId);
   const plan = planInstant(instant.length, s, used);
@@ -1029,15 +1147,6 @@ export function previewUserPush(userId: number, limit = 6): {
     usedThisHour: used,
     caps: { maxPerInstant: s.maxPerInstant, maxPerHour: s.maxPerHour, maxPerBatch: s.maxPerBatch, batchIntervalMin: s.batchIntervalMin, budget: Math.max(0, s.maxPerHour - used) },
   };
-}
-
-function checkReason(item: FreshItem & { sourceId: string }, s: PushSettings): string | null {
-  if (!passesPushFilters(item, s)) {
-    // 复用全局判定后做一次「为什么」的粗分类，够前端展示即可
-    if (!s.enabled) return "disabled";
-    return "filtered";
-  }
-  return null;
 }
 
 export type { DetectedChat };

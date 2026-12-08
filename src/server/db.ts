@@ -8,7 +8,10 @@ let dbGeneration = 0;
 
 const SCHEMA_VERSION = 1;
 
-const MIGRATIONS: string[] = [
+/** 迁移既可以是 SQL 脚本，也可以是带守卫的函数（SQLite 没有 ADD COLUMN IF NOT EXISTS）。 */
+type Migration = string | ((conn: DatabaseSync) => void);
+
+const MIGRATIONS: Migration[] = [
   /* v1 */ `
   CREATE TABLE IF NOT EXISTS sources (
     id           TEXT PRIMARY KEY,
@@ -555,6 +558,104 @@ const MIGRATIONS: string[] = [
   INSERT OR IGNORE INTO external_providers (id, label, builtin, enabled, config, sort, created_at)
     VALUES ('searxng', 'SearXNG · 网页搜索', 1, 0, '{"baseUrl":"","categories":""}', 30, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
   `,
+  /* v35：记住每个采集源上次套用的是哪一版种子（指纹）。
+     种子变了才覆盖 config / interval_sec，没变就不动管理员的调整；name 一律不覆盖。
+     用独立表而不是给 sources 加列：`CREATE TABLE IF NOT EXISTS` 天然幂等，
+     老库重跑迁移（测试里会用 PRAGMA user_version 回拨来模拟）不会撞 duplicate column。 */
+  `
+  CREATE TABLE IF NOT EXISTS source_seed_versions (
+    source_id  TEXT PRIMARY KEY,
+    hash       TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  `,
+  /* v36：正则屏蔽的命中结果持久化。
+     正则没法下推成 SQL，以前每次列表请求拉全表 5000+ 行跑 JS 正则（5-6 秒），
+     只要插入一条 active 条目缓存就失效重算。现在把命中落到这张表，查询退化为 NOT IN 子查询。
+     item_id 外键 ON DELETE CASCADE：getDb() 每连接都开 PRAGMA foreign_keys=ON，
+     条目被 retention 或手动删除时这里的行自动消失，不需要额外的孤儿清理任务。 */
+  `
+  CREATE TABLE IF NOT EXISTS blocked_items (
+    item_id    INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    rule_id    TEXT NOT NULL,
+    matched_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_blocked_items_rule ON blocked_items(rule_id);
+  `,
+  /* v37：攒批推送队列落库。
+     以前 queue 是纯内存数组 + slice(-200)：进程重启丢队列，超限静默截断。
+     一条元素 = 一个条目（enqueue 按 item_id 去重，全局广播），所以 item_id 唯一即可；
+     面向单个用户的投递走 user_push_deliveries，不在这张表。
+     SQL 里没有外键：条目被 retention 删掉后待发行仍需保留（推送时二次回查发现条目没了会自行丢弃并删行），
+     这里加 CASCADE 反而会让「删了条目但推送记录丢失」变得更难排查。 */
+  `
+  CREATE TABLE IF NOT EXISTS push_pending (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id    INTEGER NOT NULL UNIQUE,
+    source_id  TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_push_pending_created ON push_pending(created_at);
+  CREATE INDEX IF NOT EXISTS idx_push_pending_created ON push_pending(created_at);
+  `,
+  /* v38：推送待发行的「认领」记录（R2）。
+     claimPending 只做 SELECT 时，两个进程能同时读到同一条、各发一次；认领状态放独立表后，
+     用一条 INSERT … SELECT … ON CONFLICT DO UPDATE … RETURNING 就能原子地只交给一个连接。
+     独立表而不是给 push_pending 加列：`CREATE TABLE IF NOT EXISTS` 幂等，
+     老库重跑迁移（测试会回拨 user_version）不会撞 duplicate column。
+     租期到期（默认 5 分钟）后可被重新认领，进程崩溃不会永久卡住。 */
+  `
+  CREATE TABLE IF NOT EXISTS push_pending_claims (
+    item_id    INTEGER PRIMARY KEY,
+    claimed_at TEXT NOT NULL,
+    claimed_by TEXT NOT NULL
+  );
+  `,
+  /* v39：runs 的清理条件是 `started_at < ?`（retention.ts 的 deleteSliced），
+     而已有的 idx_runs_source 是 (source_id, started_at DESC)——首列不是 started_at，
+     这个条件用不上它，每 500 行一片都会退化成一次全表扫描；驱动是同步的（node:sqlite 的 DatabaseSync），
+     整轮清理会一直占着事件循环。
+     为什么必须新开一条迁移、不能只补进 v1 的建表脚本：migrate() 只执行
+     `current <= v < MIGRATIONS.length` 的那几段，老库的 PRAGMA user_version 已经是 37，
+     v1 那段不会再跑——只写在 v1 里，现网的老库永远拿不到这个索引。 */
+  `
+  CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at);
+  `,
+  /* v40：推送链路的两个「状态位」，都不给既有表加列。
+     原因和 v34/v37 一样：migrate() 只跑 `current <= v < MIGRATIONS.length` 的那几段，而测试会
+     把 PRAGMA user_version 回拨后重跑一遍；ALTER TABLE ADD COLUMN 第二次执行就撞 duplicate column，
+     所以承载状态一律用 `CREATE TABLE IF NOT EXISTS` 的独立表（天然可重放）。
+
+     push_permanent_failures：4xx 这类配置性错误的落点（400 文本超限、401 token 失效、403 bot 被踢、
+     404 chat 不存在）。push_pending 里的行要保留（last_error 供排查），但不能再被 claimPending 认领、
+     也不能算进「攒批队列」——否则「配置错了整批发不出去」在面板上看起来一切正常。
+     user_push_delivery_claims：个人投递的认领时间。`user_push_deliveries.status='sending'` 表示已被
+     某个进程认领、发送中；这张表只回答「这条 sending 卡了多久」，超过租期复位成 queued（进程崩溃兜底）。 */
+  `
+  CREATE TABLE IF NOT EXISTS push_permanent_failures (
+    item_id   INTEGER PRIMARY KEY,
+    error     TEXT NOT NULL,
+    failed_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS user_push_delivery_claims (
+    delivery_id INTEGER PRIMARY KEY,
+    claimed_at  TEXT NOT NULL,
+    claimed_by  TEXT NOT NULL
+  );
+  `,
+  /* v41：点赞（个人信号，不参与全局排序）。
+     SQLite 没有 ADD COLUMN IF NOT EXISTS，而测试会回拨 user_version 重跑迁移，
+     直接 ALTER 第二次会撞 duplicate column；这里用函数守卫先查 PRAGMA table_info。 */
+  (conn) => {
+    const columns = conn.prepare("PRAGMA table_info(user_item_states)").all() as { name: string }[];
+    if (!columns.some((column) => column.name === "liked")) {
+      conn.exec("ALTER TABLE user_item_states ADD COLUMN liked INTEGER NOT NULL DEFAULT 0");
+    }
+    conn.exec("CREATE INDEX IF NOT EXISTS idx_uis_user_liked ON user_item_states(user_id, liked)");
+  },
 ];
 
 export function dbPath(): string {
@@ -594,8 +695,10 @@ export function migrate(): number {
   const row = conn.prepare("PRAGMA user_version").get() as { user_version: number } | undefined;
   const current = Number(row?.user_version ?? 0);
   for (let v = current; v < MIGRATIONS.length; v += 1) {
+    const migration = MIGRATIONS[v]!;
     try {
-      conn.exec(MIGRATIONS[v]!);
+      if (typeof migration === "string") conn.exec(migration);
+      else migration(conn);
     } catch (err) {
       // 幂等重跑：ADD COLUMN 的列已存在说明该迁移已生效（如测试把 user_version
       // 倒回去重跑旧迁移时会撞上），只放过 duplicate column，其余错误照常抛出。
@@ -635,31 +738,54 @@ export function run(sql: string, ...params: SqlValue[]) {
 }
 
 /**
- * 写事务：BEGIN IMMEDIATE 先拿写锁再读，邀请码核销这类「读-判-写」必须用它，
- * 否则两个并发请求会同时读到 used_count 还没满而超发。
+ * 事务嵌套深度：SQLite 不支持 `BEGIN` 嵌套（会直接报 "cannot start a transaction within a transaction"），
+ * 所以内层用 SAVEPOINT 实现真正的嵌套语义（见 transaction()）。
  */
-export function txImmediate<T>(fn: () => T): T {
+let txDepth = 0;
+
+/**
+ * 真正的事务实现：外层 BEGIN / COMMIT / ROLLBACK，内层 SAVEPOINT / RELEASE / ROLLBACK TO。
+ *
+ * 之前内层只是 `return fn()`：内层抛错时它的写入留在外层事务里，如果外层 catch 住了这个错继续往下写，
+ * 提交后就是「内层的半写被一起提交」——内层写入消失（没回滚也没完成）而外层后续写入可见，这正是最坏的形态。
+ * 用 SAVEPOINT 后内层失败只回滚内层，外层要么继续（内层写入确实全部撤销），要么整体回滚，不会出现半写。
+ */
+function transaction<T>(begin: "BEGIN" | "BEGIN IMMEDIATE", fn: () => T): T {
   const conn = getDb();
-  conn.exec("BEGIN IMMEDIATE");
+  const depth = txDepth;
+  const savepoint = `sp_${depth}`;
+  if (depth === 0) conn.exec(begin);
+  else conn.exec(`SAVEPOINT ${savepoint}`);
+  txDepth += 1;
   try {
     const out = fn();
-    conn.exec("COMMIT");
+    if (depth === 0) conn.exec("COMMIT");
+    else conn.exec(`RELEASE ${savepoint}`);
     return out;
   } catch (err) {
-    conn.exec("ROLLBACK");
+    if (depth === 0) {
+      conn.exec("ROLLBACK");
+    } else {
+      // 只回滚内层的写入，然后释放这个 savepoint（外层还能继续，也能整体回滚）
+      conn.exec(`ROLLBACK TO ${savepoint}`);
+      conn.exec(`RELEASE ${savepoint}`);
+    }
     throw err;
+  } finally {
+    txDepth -= 1;
   }
 }
 
+/**
+ * 写事务：BEGIN IMMEDIATE 先拿写锁再读，邀请码核销这类「读-判-写」必须用它，
+ * 否则两个并发请求会同时读到 used_count 还没满而超发。
+ *
+ * 可重入：内层用 SAVEPOINT，失败只回滚内层（见 transaction() 的说明）。
+ */
+export function txImmediate<T>(fn: () => T): T {
+  return transaction("BEGIN IMMEDIATE", fn);
+}
+
 export function tx<T>(fn: () => T): T {
-  const conn = getDb();
-  conn.exec("BEGIN");
-  try {
-    const out = fn();
-    conn.exec("COMMIT");
-    return out;
-  } catch (err) {
-    conn.exec("ROLLBACK");
-    throw err;
-  }
+  return transaction("BEGIN", fn);
 }

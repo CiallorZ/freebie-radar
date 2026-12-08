@@ -23,6 +23,7 @@ import { KIND_LABEL, OBTAIN_LABEL, categoryLabel, timeAgo } from "../lib/sources
 import type { AiPayload, AiSettings, AiSourceMode, AiStage, AiStats, Source } from "../types.ts";
 import { t } from "../lib/i18n.ts";
 import { AiProtocolField } from "./AiProtocolField.tsx";
+import { FetchModelsButton, ModelPicker, ModelProfileFields, type DiscoveredModel } from "./AiModelFields.tsx";
 
 const STAGE_META: Record<AiStage, { label: string; cls: string }> = {
   sync: { label: t("推送前同步"), cls: "bg-brand-subtle text-accent border-brand-border" },
@@ -132,6 +133,8 @@ export function AiPanel({
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [sampleFilter, setSampleFilter] = useState<"all" | "kept" | "rejected">("all");
   const [sampleQuery, setSampleQuery] = useState("");
+  const [discovering, setDiscovering] = useState(false);
+  const [discovered, setDiscovered] = useState<{ models: DiscoveredModel[]; error?: string } | null>(null);
 
   useEffect(() => {
     if (data?.settings && !form) setForm({ ...data.settings });
@@ -262,6 +265,28 @@ export function AiPanel({
     }
   }
 
+  async function fetchModels() {
+    setDiscovering(true);
+    setDiscovered({ models: [] });
+    try {
+      const r = await fetch("/api/ai/models", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          protocol: form?.protocol,
+          baseUrl: form?.baseUrl ?? "",
+          apiKey: (form?.apiKey ?? "").startsWith("••••") ? "" : (form?.apiKey ?? ""),
+        }),
+      });
+      const j = (await r.json()) as { ok: boolean; models: DiscoveredModel[]; error?: string };
+      setDiscovered({ models: j.models ?? [], error: j.ok ? undefined : (j.error ?? t("获取失败")) });
+    } catch (err) {
+      setDiscovered({ models: [], error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setDiscovering(false);
+    }
+  }
+
   async function runTest() {
     setTesting(true);
     setTest(null);
@@ -270,6 +295,8 @@ export function AiPanel({
         protocol: form?.protocol,
         baseUrl: form?.baseUrl ?? "",
         model: form?.model ?? "",
+        profile: form?.profile,
+        reasoningLevel: form?.reasoningLevel ?? "",
         apiKey: (form?.apiKey ?? "").startsWith("••••") ? "" : (form?.apiKey ?? ""),
         timeoutSec: form?.timeoutSec,
         extraPrompt: form?.extraPrompt,
@@ -348,7 +375,7 @@ export function AiPanel({
     const next = form.sourceIds.includes(id)
       ? form.sourceIds.filter((x) => x !== id)
       : [...form.sourceIds, id];
-    setForm({ ...form, sourceIds: next });
+    setForm((prev) => (prev ? { ...prev, sourceIds: next } : prev));
     void save({ sourceIds: next });
   };
 
@@ -732,7 +759,7 @@ export function AiPanel({
             hint={t("自动跳过求助/问价/游戏更新补丁等明显非福利帖，不送 AI 也不主动直推")}
             value={form.preFilterEnabled}
             onChange={(v) => {
-              setForm({ ...form, preFilterEnabled: v });
+              setForm((prev) => (prev ? { ...prev, preFilterEnabled: v } : prev));
               void save({ preFilterEnabled: v }, v ? t("已开启规则初筛") : t("已关闭规则初筛（全量直通 AI）"));
             }}
           />
@@ -741,7 +768,7 @@ export function AiPanel({
             hint={t("Epic/Steam/GamerPower/CheapShark/ITAD/SharewareOnSale 等纯白嫖源直接判真福利省额度")}
             value={form.skipFreebieSources}
             onChange={(v) => {
-              setForm({ ...form, skipFreebieSources: v });
+              setForm((prev) => (prev ? { ...prev, skipFreebieSources: v } : prev));
               void save({ skipFreebieSources: v }, v ? t("纯白嫖专源已设为免审直通") : t("纯白嫖专源已恢复送 AI"));
             }}
           />
@@ -767,7 +794,7 @@ export function AiPanel({
                   min={6}
                   max={168}
                   value={form.aiDedupWindowHours}
-                  onChange={(e) => setForm({ ...form, aiDedupWindowHours: Number(e.target.value) })}
+                  onChange={(e) => setForm((prev) => (prev ? { ...prev, aiDedupWindowHours: Number(e.target.value) } : prev))}
                   onBlur={() => void save({ aiDedupWindowHours: form.aiDedupWindowHours })}
                   className="w-14 rounded border border-ink-200 bg-surface px-1.5 py-0.5 text-center font-mono text-[12px]"
                 />
@@ -780,7 +807,7 @@ export function AiPanel({
                 aria-label={t("AI 语义去重（自动）")}
                 onClick={() => {
                   const next = !form.aiDedupEnabled;
-                  setForm({ ...form, aiDedupEnabled: next });
+                  setForm((prev) => (prev ? { ...prev, aiDedupEnabled: next } : prev));
                   void save({ aiDedupEnabled: next }, next ? t("已开启 AI 语义去重") : t("已关闭 AI 语义去重"));
                 }}
                 className="inline-flex items-center gap-2 rounded-lg border border-ink-200 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-700 transition-colors hover:border-ink-300"
@@ -828,7 +855,7 @@ export function AiPanel({
                   key={m.key}
                   type="button"
                   onClick={() => {
-                    setForm({ ...form, sourceMode: m.key });
+                    setForm((prev) => (prev ? { ...prev, sourceMode: m.key } : prev));
                     void save({ sourceMode: m.key });
                   }}
                   className={
@@ -878,7 +905,7 @@ export function AiPanel({
               type="checkbox"
               checked={form.enabled}
               onChange={(e) => {
-                setForm({ ...form, enabled: e.target.checked });
+                setForm((prev) => (prev ? { ...prev, enabled: e.target.checked } : prev));
                 void save({ enabled: e.target.checked }, e.target.checked ? t("已启用 AI 语义审核") : t("已关闭 AI 语义审核"));
               }}
               className="h-3.5 w-3.5 accent-brand"
@@ -889,37 +916,75 @@ export function AiPanel({
 
         <div className="grid gap-3 sm:grid-cols-3">
           <label className="block">
-            <span className="mb-1 block text-[12px] font-medium text-ink-700">{t("API 端点（OpenAI 兼容）")}</span>
+            <span className="mb-1 flex min-h-6 items-center text-[12px] font-medium text-ink-700">{t("API 端点")}</span>
             <input
               value={form.baseUrl}
-              onChange={(e) => setForm({ ...form, baseUrl: e.target.value })}
+              onChange={(e) => setForm((prev) => (prev ? { ...prev, baseUrl: e.target.value } : prev))}
               placeholder="https://api.openai.com/v1"
               className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 font-mono text-[12px] text-ink-900 outline-none focus:border-brand"
             />
           </label>
-          <label className="block">
-            <span className="mb-1 block text-[12px] font-medium text-ink-700">{t("模型名")}</span>
+          <div className="block min-w-0">
+            <span className="mb-1 flex min-h-6 items-center justify-between gap-2">
+              <label htmlFor="ai-model-name" className="truncate text-[12px] font-medium text-ink-700">
+                {t("模型名")}
+              </label>
+              {/* 没有端点就没有可探测的目标：服务端会回 400，这里先挡住省一次空往返。 */}
+              <FetchModelsButton busy={discovering} disabled={!form.baseUrl.trim()} onClick={() => void fetchModels()} />
+            </span>
             <input
+              id="ai-model-name"
               value={form.model}
-              onChange={(e) => setForm({ ...form, model: e.target.value })}
+              onChange={(e) => setForm((prev) => (prev ? { ...prev, model: e.target.value } : prev))}
               placeholder="mercury-3"
               className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 font-mono text-[12px] text-ink-900 outline-none focus:border-brand"
             />
-          </label>
+            {discovered && (
+              <ModelPicker
+                models={discovered.models}
+                busy={discovering}
+                error={discovered.error}
+                onClose={() => setDiscovered(null)}
+                onPick={(m) => {
+                  // 探测回来的档案是该模型的完整真相：整体替换而不是合并。
+                  // 合并会把上一个模型手填的容量带过来，用户看到的是旧模型的数字。
+                  setForm((prev) => {
+                    if (!prev) return prev;
+                    const profile = m.profile;
+                    // 换模型后原来的档位可能已经不存在，悬空值会被服务端静默丢弃，这里一并清掉。
+                    const stillThere = (profile.reasoningEfforts ?? []).some((r) => r.level === (prev.reasoningLevel ?? ""));
+                    return { ...prev, model: m.id, profile, reasoningLevel: stillThere ? prev.reasoningLevel : "" };
+                  });
+                  setDiscovered(null);
+                }}
+              />
+            )}
+          </div>
           <label className="block">
-            <span className="mb-1 block text-[12px] font-medium text-ink-700">
+            <span className="mb-1 flex min-h-6 items-center text-[12px] font-medium text-ink-700">
               API Key {s.hasKey && <span className="font-normal text-ink-500">{t("（当前 ")}{s.keyHint}{t("）")}</span>}
             </span>
             <input
               type="password"
               value={(form.apiKey ?? "").startsWith("••••") ? "" : (form.apiKey ?? "")}
-              onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
+              onChange={(e) => setForm((prev) => (prev ? { ...prev, apiKey: e.target.value } : prev))}
               placeholder={s.hasKey ? t("已配置，留空保持不变") : "sk-..."}
               className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 font-mono text-[12px] text-ink-900 outline-none focus:border-brand"
             />
           </label>
-          <AiProtocolField value={form.protocol} onChange={(protocol) => setForm({ ...form, protocol })} />
+          <AiProtocolField value={form.protocol} onChange={(protocol) => setForm((prev) => (prev ? { ...prev, protocol } : prev))} />
         </div>
+
+        {/* 模型档案：容量、视觉与思考档位；探测后会预填，也能手改 */}
+        <ModelProfileFields
+          profile={form.profile ?? {}}
+          reasoningLevel={form.reasoningLevel ?? ""}
+          // 函数式更新：同一事件里 profile 与 reasoningLevel 可能各改一次，
+          // 旧写法 setForm({ ...form }) 会让后一次把前一次的结果整体覆盖掉。
+          onReasoningLevel={(reasoningLevel) => setForm((prev) => (prev ? { ...prev, reasoningLevel } : prev))}
+          onChange={(profile) => setForm((prev) => (prev ? { ...prev, profile } : prev))}
+          showThinking={form.protocol === "anthropic"}
+        />
 
         {/* 性能参数 */}
         <div className="grid gap-3 sm:grid-cols-4">
@@ -931,7 +996,7 @@ export function AiPanel({
               max={500}
               step={10}
               value={form.maxItems}
-              onChange={(e) => setForm({ ...form, maxItems: Number(e.target.value) })}
+              onChange={(e) => setForm((prev) => (prev ? { ...prev, maxItems: Number(e.target.value) } : prev))}
               className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-1 font-mono text-[12px] text-ink-900 outline-none focus:border-brand"
             />
           </label>
@@ -942,7 +1007,7 @@ export function AiPanel({
               min={2}
               max={20}
               value={form.batchSize}
-              onChange={(e) => setForm({ ...form, batchSize: Number(e.target.value) })}
+              onChange={(e) => setForm((prev) => (prev ? { ...prev, batchSize: Number(e.target.value) } : prev))}
               className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-1 font-mono text-[12px] text-ink-900 outline-none focus:border-brand"
             />
           </label>
@@ -953,7 +1018,7 @@ export function AiPanel({
               min={1}
               max={8}
               value={form.concurrency}
-              onChange={(e) => setForm({ ...form, concurrency: Number(e.target.value) })}
+              onChange={(e) => setForm((prev) => (prev ? { ...prev, concurrency: Number(e.target.value) } : prev))}
               className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-1 font-mono text-[12px] text-ink-900 outline-none focus:border-brand"
             />
           </label>
@@ -964,7 +1029,7 @@ export function AiPanel({
               min={5}
               max={60}
               value={form.timeoutSec}
-              onChange={(e) => setForm({ ...form, timeoutSec: Number(e.target.value) })}
+              onChange={(e) => setForm((prev) => (prev ? { ...prev, timeoutSec: Number(e.target.value) } : prev))}
               className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-1 font-mono text-[12px] text-ink-900 outline-none focus:border-brand"
             />
           </label>
@@ -995,7 +1060,7 @@ export function AiPanel({
                   min={1}
                   max={15}
                   value={form.feedbackLimit}
-                  onChange={(e) => setForm({ ...form, feedbackLimit: Number(e.target.value) })}
+                  onChange={(e) => setForm((prev) => (prev ? { ...prev, feedbackLimit: Number(e.target.value) } : prev))}
                   className="w-12 rounded border border-ink-200 bg-surface px-1.5 py-0.5 text-center font-mono text-[12px]"
                 />
                 {t("条")}
@@ -1011,7 +1076,7 @@ export function AiPanel({
                 type="button"
                 onClick={() => {
                   const next = !form.learnFromFeedback;
-                  setForm({ ...form, learnFromFeedback: next });
+                  setForm((prev) => (prev ? { ...prev, learnFromFeedback: next } : prev));
                   void save({ learnFromFeedback: next }, next ? t("已开启偏好自适应") : t("已关闭偏好自适应"));
                 }}
                 className={
@@ -1064,7 +1129,7 @@ export function AiPanel({
           </div>
           <textarea
             value={form.extraPrompt}
-            onChange={(e) => setForm({ ...form, extraPrompt: e.target.value })}
+            onChange={(e) => setForm((prev) => (prev ? { ...prev, extraPrompt: e.target.value } : prev))}
             rows={3}
             placeholder={t("例如：1. 需要企业认证/营业执照的活动判 keep=false；2. 开源免费 AI 接口/白嫖算力券优先给 quality=5...")}
             className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-2 text-[12px] leading-relaxed text-ink-800 outline-none focus:border-brand"
@@ -1080,6 +1145,8 @@ export function AiPanel({
                 protocol: form.protocol,
                 baseUrl: form.baseUrl,
                 model: form.model,
+                profile: form.profile,
+                reasoningLevel: form.reasoningLevel ?? "",
                 apiKey: (form.apiKey ?? "").startsWith("••••") ? "" : (form.apiKey ?? ""),
                 maxItems: form.maxItems,
                 batchSize: form.batchSize,
@@ -1128,7 +1195,7 @@ export function AiPanel({
                 <button
                   type="button"
                   onClick={() => {
-                    setForm({ ...form, systemPrompt: "" });
+                    setForm((prev) => (prev ? { ...prev, systemPrompt: "" } : prev));
                     void save({ systemPrompt: "" }, t("已恢复内置主提示词"));
                   }}
                   className="text-[12px] font-medium text-accent hover:underline"
@@ -1139,7 +1206,7 @@ export function AiPanel({
             </div>
             <textarea
               value={form.systemPrompt || (s.promptIsDefault ? s.defaultPrompt : "")}
-              onChange={(e) => setForm({ ...form, systemPrompt: e.target.value })}
+              onChange={(e) => setForm((prev) => (prev ? { ...prev, systemPrompt: e.target.value } : prev))}
               rows={11}
               className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-2 font-mono text-[12px] leading-relaxed text-ink-800 outline-none focus:border-brand"
             />

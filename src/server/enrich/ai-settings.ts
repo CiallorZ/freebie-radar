@@ -1,6 +1,9 @@
 import { config } from "../config.ts";
 import { normalizeAiProtocol, type AiProtocol } from "../../shared/ai-protocol.ts";
+import { normalizeModelProfile, type AiModelProfile } from "../../shared/ai-model.ts";
 import { requestAiText } from "./ai-client.ts";
+import { lookup } from "node:dns/promises";
+import { assertPublicEndpoint, discoverModels, pinnedFetch, ModelDiscoveryError, type DiscoveredModel } from "./model-catalog.ts";
 import { all, get, run } from "../db.ts";
 import type { RawItem } from "../collectors/types.ts";
 import { isNoiseTitle } from "./noise.ts";
@@ -40,6 +43,10 @@ export type AiSettings = {
   apiKey: string;
   /** 模型名 */
   model: string;
+  /** 当前模型的容量与能力档案；探测或手填后用于展示与请求预算。 */
+  profile?: AiModelProfile;
+  /** 选中的思考档位；空字符串表示按端点默认，不发任何思考参数。 */
+  reasoningLevel?: string;
   /** 每轮最多送审多少条（20-500） */
   maxItems: number;
   /** 每批发送条数（2-20，默认 6） */
@@ -121,6 +128,8 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   baseUrl: config.aiBaseUrl,
   apiKey: config.aiApiKey,
   model: config.aiModel,
+  profile: undefined,
+  reasoningLevel: "",
   maxItems: Math.min(Math.max(config.aiMaxItems, 20), 500),
   batchSize: 6,
   concurrency: 4,
@@ -160,7 +169,11 @@ function normalizeSourceMode(v: unknown): AiSourceMode {
   return v === "exclude" || v === "only" ? v : "all";
 }
 
-function normalizeSettings(raw: Partial<AiSettings>, base: AiSettings): AiSettings {
+function normalizeSettings(rawIn: Partial<AiSettings>, base: AiSettings): AiSettings {
+  // 路由层把请求体原样透传，非对象（字符串/数字/数组）会让下面的 `in` 运算符直接抛，
+  // 一处收口比在每个路由上各判一次更可靠。
+  const raw: Partial<AiSettings> =
+    rawIn && typeof rawIn === "object" && !Array.isArray(rawIn) ? rawIn : {};
   return {
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : base.enabled,
     protocol: normalizeAiProtocol(raw.protocol ?? base.protocol),
@@ -170,6 +183,9 @@ function normalizeSettings(raw: Partial<AiSettings>, base: AiSettings): AiSettin
         ? raw.apiKey.trim()
         : base.apiKey,
     model: typeof raw.model === "string" ? raw.model.trim() : base.model,
+    // 档案字段互相独立：探测补一半、手填补另一半都要能存下来。
+    profile: "profile" in raw ? normalizeModelProfile(raw.profile) : base.profile,
+    reasoningLevel: typeof raw.reasoningLevel === "string" ? raw.reasoningLevel.trim() : base.reasoningLevel,
     maxItems: numOr(raw.maxItems, base.maxItems, 20, 500),
     batchSize: numOr(raw.batchSize, base.batchSize, 2, 20),
     concurrency: numOr(raw.concurrency, base.concurrency, 1, 8),
@@ -285,6 +301,8 @@ export function publicAiSettings(s = getAiSettings()) {
     protocol: normalizeAiProtocol(s.protocol),
     baseUrl: s.baseUrl,
     model: s.model,
+    profile: normalizeModelProfile(s.profile),
+    reasoningLevel: s.reasoningLevel ?? "",
     maxItems: s.maxItems,
     batchSize: s.batchSize,
     concurrency: s.concurrency,
@@ -339,6 +357,7 @@ type CallResult = { map: Map<number, AiVerdict>; ttfbMs: number };
 async function callOnce(
   payload: { index: number; title: string; summary: string }[],
   s: AiSettings,
+  fetchImpl?: typeof fetch,
 ): Promise<CallResult> {
   const timeoutMs = s.timeoutSec * 1000;
   const ac = new AbortController();
@@ -347,9 +366,9 @@ async function callOnce(
   const tag = `[ai] batch n=${payload.length} idx=${payload[0]?.index ?? "-"}`;
   try {
     const { content, ttfbMs: ttfb } = await requestAiText(
-      s,
+      { ...s, profile: s.profile, reasoningLevel: s.reasoningLevel },
       { system: buildSystemPrompt(s), user: JSON.stringify(payload) },
-      { signal: ac.signal },
+      { signal: ac.signal, fetchImpl },
     );
     console.log(`${tag} 完成 ${Date.now() - t0}ms（响应头 ${ttfb}ms）`);
     const jsonText = /\[[\s\S]*\]/.exec(content)?.[0];
@@ -413,7 +432,7 @@ function aiSummaryExcerpt(it: { summary?: string | null; content?: string | null
 export async function reviewItems(
   items: RawItem[],
   settings?: AiSettings,
-  hooks?: { onBatch?: (ev: ReviewBatchEvent) => void },
+  hooks?: { onBatch?: (ev: ReviewBatchEvent) => void; fetchImpl?: typeof fetch },
 ): Promise<Map<number, AiVerdict> | null> {
   const s = settings ?? getAiSettings();
   if (!aiReady(s) || !items.length) return null;
@@ -441,7 +460,7 @@ export async function reviewItems(
     let lastErr: string | undefined;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        const res = await callOnce(job.payload, s);
+        const res = await callOnce(job.payload, s, hooks?.fetchImpl);
         hooks?.onBatch?.({
           start: job.start,
           count: job.chunk.length,
@@ -485,7 +504,10 @@ export async function reviewItems(
 }
 
 /** 连通性测试：支持传入表单草稿直接测试（无需先保存），返回完整判定维度与耗时。 */
-export async function testAiConnection(draft?: Partial<AiSettings>): Promise<{
+export async function testAiConnection(
+  draft?: Partial<AiSettings>,
+  options: { resolve?: typeof lookup } = {},
+): Promise<{
   ok: boolean;
   ms: number;
   model: string;
@@ -496,9 +518,24 @@ export async function testAiConnection(draft?: Partial<AiSettings>): Promise<{
   const s: AiSettings = {
     ...normalizeSettings(draft ?? {}, cur),
     enabled: true, // 测试接口允许在开启总开关前先验证连通性
+    // 目标地址是调用方给的，不能无条件把库里的密钥带上；与探测共用同一套口径。
+    apiKey: resolveDraftKey(draft, normalizeSettings(draft ?? {}, cur).baseUrl, cur),
   };
   if (!s.baseUrl || !s.model) {
     return { ok: false, ms: 0, model: s.model, results: [], error: "请先填写 API 端点与模型名" };
+  }
+  // 连通测试同样会向调用方填的地址发真实请求，地址校验口径与探测保持一致。
+  // 校验通过后要用解析到的 IP 钉住 socket：只校验不钉住，两次解析之间的 DNS 变化
+  // （rebinding）就能把请求引到内网。
+  let pin: ReturnType<typeof pinnedFetch> | null = null;
+  try {
+    const { pinned } = await assertPublicEndpoint(s.baseUrl, options.resolve);
+    pin = pinnedFetch(pinned);
+  } catch (err) {
+    return {
+      ok: false, ms: 0, model: s.model, results: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 
   const samples: RawItem[] = [
@@ -518,6 +555,7 @@ export async function testAiConnection(draft?: Partial<AiSettings>): Promise<{
   });
   try {
     const map = await reviewItems(samples, s, {
+      fetchImpl: pin.fetch,
       onBatch: (ev) => {
         let kept = 0;
         let rejected = 0;
@@ -582,6 +620,65 @@ export async function testAiConnection(draft?: Partial<AiSettings>): Promise<{
       results: [],
       error: msg,
     };
+  } finally {
+    // 连接池用完即销毁，Agent 留着会拖住进程退出。
+    pin?.dispose();
+  }
+}
+
+export type { DiscoveredModel };
+export { ModelDiscoveryError };
+
+/** 两个地址是否指向同一台主机（协议无关），用于判断能不能带上已保存的密钥。 */
+function sameHost(a: string, b: string): boolean {
+  try {
+    const left = new URL(a);
+    const right = new URL(b);
+    // 还要求协议一致：否则把 baseUrl 改成 http:// 同一主机，就能让库里的 key 明文出站。
+    return left.protocol === right.protocol && left.host.toLowerCase() === right.host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 决定这次请求能带哪把密钥。
+ *
+ * 表单里密钥打码后前端发的是空串，服务端于是回落到已保存的密钥。但**目标地址
+ * 是随便填的**：无条件回落等于给了「换 baseUrl 就把库里 Key 发出去」的原语。
+ * 所以只在草稿填了密钥、或目标主机与已保存端点一致时才带上。
+ * 探测与连通测试共用这一套口径，避免只补一处。
+ * @param rawBody - 路由收到的原始请求体（可能不是对象）。
+ * @param draftBaseUrl - 本次要打的目标地址。
+ * @param cur - 已保存的配置。
+ * @returns 本次可用的密钥，没有则为空串。
+ */
+export function resolveDraftKey(rawBody: unknown, draftBaseUrl: string, cur: AiSettings): string {
+  const body = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody) ? (rawBody as Partial<AiSettings>) : {};
+  const typed = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+  if (typed) return typed;
+  return sameHost(draftBaseUrl, cur.baseUrl) ? cur.apiKey : "";
+}
+
+/**
+ * 「获取可用模型」入口：用传入的草稿（不必先保存）探测端点，返回可选模型与容量档案。
+ * @param draft - 表单当前显示的基础地址、协议与密钥；缺的字段回落到已保存配置。
+ * @returns 模型列表；失败时带可直接展示的 `error`。
+ */
+export async function listAvailableModels(
+  draft?: Partial<AiSettings>,
+): Promise<{ ok: boolean; models: DiscoveredModel[]; error?: string }> {
+  const cur = getAiSettings();
+  const s = normalizeSettings(draft ?? {}, cur);
+  if (!s.baseUrl.trim()) return { ok: false, models: [], error: "请先填写 API 端点" };
+  const apiKey = resolveDraftKey(draft, s.baseUrl, cur);
+  try {
+    const models = await discoverModels({ baseUrl: s.baseUrl, protocol: s.protocol, apiKey }, {});
+    return { ok: true, models };
+  } catch (err) {
+    const message =
+      err instanceof ModelDiscoveryError || err instanceof Error ? err.message : String(err);
+    return { ok: false, models: [], error: message };
   }
 }
 

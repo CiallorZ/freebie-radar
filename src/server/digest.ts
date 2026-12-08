@@ -1,4 +1,4 @@
-import { config } from "./config.ts";
+import { config, isPublicSite } from "./config.ts";
 import { all, get, run } from "./db.ts";
 import { CATEGORY_LABEL, dedupeByTitle, KIND_LABEL, type ContentKind, type DedupeEntry } from "./enrich/index.ts";
 import { hasValueSignal, isNoiseTitle } from "./enrich/noise.ts";
@@ -60,6 +60,20 @@ function recentDigestPushed(day: string): { ids: Set<number>; seeds: DedupeEntry
   );
   return { ids, seeds };
 }
+/**
+ * 日报/周报会发布到公开站（网页日报页、RSS、Telegram 频道），所以**生成时**就按公开视图的口径
+ * 剔除隐藏分类：与 `routes.ts` 的 `guestHiddenClause` 同源（同一份 `GUEST_HIDDEN_CATEGORIES`，
+ * 同样只在 `SITE_MODE=public` 生效），区别是这里在生成期一次性定格，不做请求级判断——
+ * 否则正文明日仍会提到网盘/网课标题，游客从 `/api/digests/:date` 的 text 里照样能读到。
+ */
+function digestHiddenCategories(): string[] {
+  return isPublicSite ? config.guestHiddenCategories : [];
+}
+
+/** 拼成 `AND COALESCE(category,'other') NOT IN (?,?)`；没有隐藏分类时返回空串。 */
+function hiddenCategoryFilter(hidden: string[]): string {
+  return hidden.length ? ` AND COALESCE(category, 'other') NOT IN (${hidden.map(() => "?").join(",")})` : "";
+}
 
 export function pickDaily(date = new Date(), topN = config.dailyTopN): DigestItem[] {
   const dayStart = new Date(date);
@@ -67,10 +81,14 @@ export function pickDaily(date = new Date(), topN = config.dailyTopN): DigestIte
   const lookback = new Date(dayStart.getTime() - 2 * 86_400_000).toISOString();
   const now = new Date().toISOString();
 
+  const hidden = digestHiddenCategories();
   const rows = all<DigestItem>(
-    "SELECT id, source_id, title, url, url_key AS urlKey, category, kind, score, expires_at, published_at, price, is_free, obtain, ai, codes FROM items WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY score DESC, COALESCE(published_at, first_seen_at) DESC LIMIT 400",
+    "SELECT id, source_id, title, url, url_key AS urlKey, category, kind, score, expires_at, published_at, price, is_free, obtain, ai, codes FROM items WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ? AND (expires_at IS NULL OR expires_at > ?)" +
+      hiddenCategoryFilter(hidden) +
+      " ORDER BY score DESC, COALESCE(published_at, first_seen_at) DESC LIMIT 400",
     lookback,
     now,
+    ...hidden,
   );
 
   const pushed = recentDigestPushed(dayKey(date));
@@ -143,6 +161,44 @@ export function formatDigest(items: DigestItem[], date = new Date()): string {
 }
 
 
+/** 解析周报 key（`YYYY-MM-DD~MM-DD`，见 `weekKey`）的区间起点与终点。 */
+function parseWeeklyKey(key: string): { start: string; end: string } | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})~(\d{2})-(\d{2})$/.exec(key.trim());
+  if (!match) return null;
+  return { start: `${match[1]}-${match[2]}-${match[3]}`, end: `${match[1]}-${match[4]}-${match[5]}` };
+}
+
+/**
+ * 按「当前可见的条目」重新生成日报/周报正文。
+ *
+ * 落库的 `payload.text` 是生成那一刻固化的，里面含当时的全部条目标题；公开站里隐藏分类
+ * （版权敏感的网盘/网课）必须对游客一起隐掉，否则 `items` 数组过滤了、正文还漏。
+ * 只在确实需要收紧的请求里调用（游客 + 公开站 + 配置了隐藏分类），登录用户与自建站沿用原文。
+ *
+ * 区间与热词一律取存档（`archive`）：周报 key 的**前一段是周初**，直接按它推算会把
+ * 11/03–11/09 显示成 10/28–11/03；实时热词更不能用，那是响应时刻的数据、不是这一期的。
+ * `archive.hotWords` 仍然传进来，但游客版**不用**它（见下面的注释），只保留签名以备以后做逐词过滤。
+ */
+export function formatDigestText(
+  items: DigestItem[],
+  kind: string | null,
+  dateKey: string,
+  archive?: { range?: string; hotWords?: string[] },
+): string {
+  if (kind === "weekly") {
+    const range = archive?.range ?? dateKey;
+    const parsed = parseWeeklyKey(range);
+    const when = parsed ? new Date(parsed.end + "T12:00:00") : new Date();
+    // 热词一律不出（S4）：存档里只有词本身、没有「这个词来自哪些条目」，无法按可见性逐词过滤；
+    // 而「访问时刻重算一遍热词」正是 R3 禁止的实时数据。取最小可信方案：游客版不返回热词段，
+    // 见 docs/deploy.md「公开站的日报与周报」。
+    return formatWeekly(items, when, { range, hotWords: [] });
+  }
+  const dayIso = dateKey.slice(0, 10);
+  const when = new Date(dayIso + "T12:00:00");
+  const safe = Number.isNaN(when.getTime()) ? new Date() : when;
+  return formatDigest(items, safe);
+}
 export type DailyResult = { date: string; count: number; text: string; pushed: boolean; skippedReason?: string };
 
 export async function runDaily(options: { dryRun?: boolean; date?: Date; log?: (m: string) => void } = {}): Promise<DailyResult> {
@@ -236,11 +292,14 @@ export function pickWeekly(date = new Date(), topN = 20): DigestItem[] {
         AND ai_keep = 1
         AND kind != 'noise'
         AND COALESCE(published_at, first_seen_at) >= ?
-        AND (expires_at IS NULL OR expires_at > ?)
+        AND (expires_at IS NULL OR expires_at > ?)` +
+        hiddenCategoryFilter(digestHiddenCategories()) +
+      `
       ORDER BY COALESCE(ai_quality, 0) DESC, score DESC, COALESCE(published_at, first_seen_at) DESC
       LIMIT 600`,
     start.toISOString(),
     now,
+    ...digestHiddenCategories(),
   );
   const rules = loadActiveBlockRules();
   const settings = getPushSettings();
@@ -276,14 +335,30 @@ export function pickWeekly(date = new Date(), topN = 20): DigestItem[] {
   return dedupeByTitle(usable, []).slice(0, topN);
 }
 
-export function formatWeekly(items: DigestItem[], date = new Date()): string {
-  const end = new Date(date);
-  const start = new Date(end.getTime() - (WEEK_DAYS - 1) * 86_400_000);
-  const range = shortDate(dayKey(start)) + " ~ " + shortDate(dayKey(end));
+/**
+ * `archive.range` = 存档的区间（`YYYY-MM-DD~MM-DD`，周报 key），`archive.hotWords` = 存档的热词。
+ * 两者都优先于实时推算：重拼历史周报时不能用响应时刻的数据。
+ * 不传就是「生成时刻」的行为（实时热词 + 按 date 反推区间）。
+ */
+export function formatWeekly(
+  items: DigestItem[],
+  date = new Date(),
+  archive?: { range?: string; hotWords?: string[] },
+): string {
+  const parsed = archive?.range ? parseWeeklyKey(archive.range) : null;
+  const end = parsed ? new Date(parsed.end + "T12:00:00") : new Date(date);
+  const start = parsed ? new Date(parsed.start + "T12:00:00") : new Date(end.getTime() - (WEEK_DAYS - 1) * 86_400_000);
+  const range = parsed
+    ? shortDate(parsed.start) + " ~ " + shortDate(parsed.end)
+    : shortDate(dayKey(start)) + " ~ " + shortDate(dayKey(end));
   const head = "🛰 资源雷达 · 本周精选（" + range + "）";
   if (!items.length) return head + "\n\n这一周没有新的可领资源，下周见。";
 
-  const hot = buildHotReport(WEEK_DAYS * 24).words.slice(0, 6).map((w) => w.w);
+  // 热词也要过公开视图的口径：周报会被贴到公开站和 Telegram 频道，不能出现网盘/网课的标题词。
+  // 重拼历史周报时用存档热词（没有就干脆不写这一行），绝不取响应时刻的数据。
+  const hot = archive?.hotWords
+    ? archive.hotWords.slice(0, 6)
+    : buildHotReport(WEEK_DAYS * 24, undefined, digestHiddenCategories()).words.slice(0, 6).map((w) => w.w);
   const byCategory = new Map<string, number>();
   for (const it of items) {
     const key = it.category ? (CATEGORY_LABEL[it.category as keyof typeof CATEGORY_LABEL] ?? it.category) : "其它";
@@ -321,7 +396,9 @@ export async function runWeekly(options: { dryRun?: boolean; date?: Date; log?: 
   const date = options.date ?? new Date();
   const key = weekKey(date);
   const items = pickWeekly(date);
-  const text = formatWeekly(items, date);
+  // 热词在生成这一刻算一次并随正文一起存档：重拼历史周报时要用存档的，不能取响应时刻的
+  const hotWords = buildHotReport(WEEK_DAYS * 24, undefined, digestHiddenCategories()).words.slice(0, 6).map((w) => w.w);
+  const text = formatWeekly(items, date, { hotWords });
 
   if (options.dryRun) {
     log("[weekly] dry-run " + key + " items=" + items.length);
@@ -336,7 +413,7 @@ export async function runWeekly(options: { dryRun?: boolean; date?: Date; log?: 
          pushed_at = COALESCE(excluded.pushed_at, digests.pushed_at), kind = 'weekly'`,
       key,
       JSON.stringify(items.map((i) => i.id)),
-      JSON.stringify({ text, count: items.length, range: key }),
+      JSON.stringify({ text, count: items.length, range: key, hotWords }),
       new Date().toISOString(),
       pushedAt,
     );

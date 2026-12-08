@@ -21,3 +21,7 @@ docs/fs-test.json
 shots/
 scripts/__pycache__/
 __pycache__/
+
+# 评审/审查临时工作区
+.qa-*/
+.qa3/

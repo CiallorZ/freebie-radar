@@ -1,10 +1,12 @@
 /**
- * 分类 / 内容形态 / 获取方式 / 频道（preset）的唯一定义源。
+ * 分类 / 内容形态 / 获取方式的唯一定义源。
  *
  * 以前同一份分类清单分散在 5 处（enrich 规则、推送白名单校验、AI 提示词、
  * 前端 label 表、数据源运维下拉），任一处加分类都要手工同步，漏一处就会出现
  * 「主页有这个小类，推送给不出 / 数据源兜底分类选不到」的错位。
  * 现在服务端与前端都从这里 import，加分类只改这一个文件。
+ *
+ * 频道（主页顶部可配置的大类）不在本文件，见 `shared/channels.ts`。
  */
 
 /* ------------------------------------------------------------------ *
@@ -168,49 +170,6 @@ export const NEWS_CATEGORY_LABEL: Record<string, string> = {
   other: "其它资讯",
 };
 
-/* ------------------------------------------------------------------ *
- * 频道（主页大类 preset）
- * ------------------------------------------------------------------ */
-
-/** 真福利/白嫖频道的分类集合：网盘、网课、实物福利各有独立频道，不混进来 */
-export const FREEBIE_CATEGORY_KEYS: Category[] = [
-  "ai", "software", "game", "cloud", "vps", "domain", "media", "design", "dev", "edu", "goods", "lottery", "invite", "opensource", "security", "hardware", "other",
-];
-
-/**
- * 频道 = 主页顶部的大类；分类白名单以它为默认集合，推送规则也支持一键套用。
- * exclude 里的分类即使出现在 categories 里也会被该频道排除（主页查询与分类胶囊都按它算）。
- */
-export const CHANNELS: { key: string; label: string; categories: Category[]; exclude?: Category[] }[] = [
-  // 开源项目即使免费也归「开源」频道：真福利是「能领到的东西」，不是「能用的项目」。
-  { key: "verified", label: "真福利", categories: FREEBIE_CATEGORY_KEYS, exclude: ["pan", "course", "offline", "lottery", "opensource"] },
-  { key: "free", label: "全部白嫖", categories: FREEBIE_CATEGORY_KEYS },
-  { key: "offline", label: "实物福利", categories: ["offline"] },
-  { key: "news", label: "重要新闻", categories: ["finance", "tech", "stock", "news", "security", "other"], exclude: ["pan", "course"] },
-  { key: "opensource", label: "开源", categories: ["ai", "dev", "opensource", "security", "cloud", "vps", "software", "tech", "design", "hardware", "edu", "other"], exclude: ["pan", "course"] },
-  { key: "deal", label: "好价", categories: ["vps", "carpool", "trade", "game", "software", "cloud", "domain", "ai", "media", "hardware", "goods", "design", "dev", "security", "edu", "other"], exclude: ["pan", "course"] },
-  { key: "info", label: "行业资讯", categories: ["finance", "stock", "tech", "ai", "dev", "hardware", "security", "cloud", "software", "game", "opensource", "design", "edu", "news", "goods", "other"], exclude: ["pan", "course"] },
-  { key: "pan", label: "网盘/网课", categories: ["pan", "course"] },
-];
-
-/** 该频道要排除的分类（主页查询用它拼 excludeCategory，避免分类胶囊里出现点了没结果的项）。 */
-export function channelExcluded(preset: string): Category[] {
-  return CHANNELS.find((c) => c.key === preset)?.exclude ?? [];
-}
-
-/** preset 未知（如 codes / urgent / starred）时返回全部分类。 */
-export function categoriesForPreset(preset: string): string[] {
-  const channel = CHANNELS.find((c) => c.key === preset);
-  if (!channel) return [...CATEGORY_KEYS];
-  const excluded = new Set<string>(channel.exclude ?? []);
-  return channel.categories.filter((key) => !excluded.has(key));
-}
-export function categoryLabelForPreset(category: string, preset: string): string {
-  if (preset === "news" || preset === "info") {
-    return NEWS_CATEGORY_LABEL[category] ?? categoryLabel(category);
-  }
-  return categoryLabel(category);
-}
 
 export function categoryLabelForKind(
   category: string | null | undefined,
