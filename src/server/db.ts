@@ -520,14 +520,17 @@ const MIGRATIONS: Migration[] = [
     UPDATE items SET category = COALESCE(NEW.category, category), kind = COALESCE(NEW.kind, kind) WHERE id = NEW.item_id;
   END;
   `,
-
-  /* v32：按「有效时间」排序的复合索引 —— 列表默认按 COALESCE(published_at, first_seen_at) DESC 排，
+  /* v32：失败源指数退避（E1）：记连续失败次数，调度按 interval × 2^n 拉长，上限 24 小时 */
+  `
+  ALTER TABLE sources ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;
+  `,
+  /* v33：按「有效时间」排序的复合索引 —— 列表默认按 COALESCE(published_at, first_seen_at) DESC 排，
      旧索引都带 score，SQLite 只能走 status 前缀再建 TEMP B-TREE 排全表 1.6 万行（单次 4-7 秒）。 */
   `
   CREATE INDEX IF NOT EXISTS idx_items_status_time
     ON items(status, COALESCE(published_at, first_seen_at) DESC);
   `,
-  /* v33：外部检索源 —— 只读外部 API，结果永不落 items；配一张短缓存表省掉重复外呼 */
+  /* v34：外部检索源 —— 只读外部 API，结果永不落 items；配一张短缓存表省掉重复外呼 */
   `
   CREATE TABLE IF NOT EXISTS external_providers (
     id         TEXT PRIMARY KEY,
@@ -555,7 +558,7 @@ const MIGRATIONS: Migration[] = [
   INSERT OR IGNORE INTO external_providers (id, label, builtin, enabled, config, sort, created_at)
     VALUES ('searxng', 'SearXNG · 网页搜索', 1, 0, '{"baseUrl":"","categories":""}', 30, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
   `,
-  /* v34：记住每个采集源上次套用的是哪一版种子（指纹）。
+  /* v35：记住每个采集源上次套用的是哪一版种子（指纹）。
      种子变了才覆盖 config / interval_sec，没变就不动管理员的调整；name 一律不覆盖。
      用独立表而不是给 sources 加列：`CREATE TABLE IF NOT EXISTS` 天然幂等，
      老库重跑迁移（测试里会用 PRAGMA user_version 回拨来模拟）不会撞 duplicate column。 */
@@ -566,7 +569,7 @@ const MIGRATIONS: Migration[] = [
     updated_at TEXT NOT NULL
   );
   `,
-  /* v35：正则屏蔽的命中结果持久化。
+  /* v36：正则屏蔽的命中结果持久化。
      正则没法下推成 SQL，以前每次列表请求拉全表 5000+ 行跑 JS 正则（5-6 秒），
      只要插入一条 active 条目缓存就失效重算。现在把命中落到这张表，查询退化为 NOT IN 子查询。
      item_id 外键 ON DELETE CASCADE：getDb() 每连接都开 PRAGMA foreign_keys=ON，
@@ -579,7 +582,7 @@ const MIGRATIONS: Migration[] = [
   );
   CREATE INDEX IF NOT EXISTS idx_blocked_items_rule ON blocked_items(rule_id);
   `,
-  /* v36：攒批推送队列落库。
+  /* v37：攒批推送队列落库。
      以前 queue 是纯内存数组 + slice(-200)：进程重启丢队列，超限静默截断。
      一条元素 = 一个条目（enqueue 按 item_id 去重，全局广播），所以 item_id 唯一即可；
      面向单个用户的投递走 user_push_deliveries，不在这张表。
@@ -598,7 +601,7 @@ const MIGRATIONS: Migration[] = [
   CREATE INDEX IF NOT EXISTS idx_push_pending_created ON push_pending(created_at);
   CREATE INDEX IF NOT EXISTS idx_push_pending_created ON push_pending(created_at);
   `,
-  /* v37：推送待发行的「认领」记录（R2）。
+  /* v38：推送待发行的「认领」记录（R2）。
      claimPending 只做 SELECT 时，两个进程能同时读到同一条、各发一次；认领状态放独立表后，
      用一条 INSERT … SELECT … ON CONFLICT DO UPDATE … RETURNING 就能原子地只交给一个连接。
      独立表而不是给 push_pending 加列：`CREATE TABLE IF NOT EXISTS` 幂等，
@@ -611,7 +614,7 @@ const MIGRATIONS: Migration[] = [
     claimed_by TEXT NOT NULL
   );
   `,
-  /* v38：runs 的清理条件是 `started_at < ?`（retention.ts 的 deleteSliced），
+  /* v39：runs 的清理条件是 `started_at < ?`（retention.ts 的 deleteSliced），
      而已有的 idx_runs_source 是 (source_id, started_at DESC)——首列不是 started_at，
      这个条件用不上它，每 500 行一片都会退化成一次全表扫描；驱动是同步的（node:sqlite 的 DatabaseSync），
      整轮清理会一直占着事件循环。
@@ -621,7 +624,7 @@ const MIGRATIONS: Migration[] = [
   `
   CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at);
   `,
-  /* v39：推送链路的两个「状态位」，都不给既有表加列。
+  /* v40：推送链路的两个「状态位」，都不给既有表加列。
      原因和 v34/v37 一样：migrate() 只跑 `current <= v < MIGRATIONS.length` 的那几段，而测试会
      把 PRAGMA user_version 回拨后重跑一遍；ALTER TABLE ADD COLUMN 第二次执行就撞 duplicate column，
      所以承载状态一律用 `CREATE TABLE IF NOT EXISTS` 的独立表（天然可重放）。
@@ -643,7 +646,7 @@ const MIGRATIONS: Migration[] = [
     claimed_by  TEXT NOT NULL
   );
   `,
-  /* v40：点赞（个人信号，不参与全局排序）。
+  /* v41：点赞（个人信号，不参与全局排序）。
      SQLite 没有 ADD COLUMN IF NOT EXISTS，而测试会回拨 user_version 重跑迁移，
      直接 ALTER 第二次会撞 duplicate column；这里用函数守卫先查 PRAGMA table_info。 */
   (conn) => {
@@ -693,8 +696,15 @@ export function migrate(): number {
   const current = Number(row?.user_version ?? 0);
   for (let v = current; v < MIGRATIONS.length; v += 1) {
     const migration = MIGRATIONS[v]!;
-    if (typeof migration === "string") conn.exec(migration);
-    else migration(conn);
+    try {
+      if (typeof migration === "string") conn.exec(migration);
+      else migration(conn);
+    } catch (err) {
+      // 幂等重跑：ADD COLUMN 的列已存在说明该迁移已生效（如测试把 user_version
+      // 倒回去重跑旧迁移时会撞上），只放过 duplicate column，其余错误照常抛出。
+      if (!/duplicate column name/i.test(err instanceof Error ? err.message : String(err))) throw err;
+      console.log(`[migrate] v${v + 1} 跳过已存在的列（幂等重跑）`);
+    }
     conn.exec(`PRAGMA user_version = ${v + 1}`);
   }
   return Math.max(current, MIGRATIONS.length);
