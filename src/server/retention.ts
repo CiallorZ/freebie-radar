@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { all, get, run } from "./db.ts";
 
 /**
@@ -257,14 +258,20 @@ export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport
   return { deleted, expiredMarked, remaining, at: new Date().toISOString() };
 }
 
-/** 数据库体积（MB），用于判断清理是否必要。 */
+/**
+ * 数据库体积（MB）：主库 + WAL + SHM 三者合计——只量主库会漏掉 WAL 里还没落盘的
+ * 几 MB，清理判断会低估。文件不存在或读不到时返回 0，不抛错。
+ */
 export function dbSizeMb(path: string): number {
-  try {
-    // 这里不在运行时读文件，交给调用方；保留占位避免引入 fs 依赖
-    return 0;
-  } catch {
-    return 0;
+  let bytes = 0;
+  for (const suffix of ["", "-wal", "-shm"]) {
+    try {
+      bytes += statSync(path + suffix).size;
+    } catch {
+      // 该文件不存在（如 WAL 还没建出来）就跳过，不影响其它文件的统计
+    }
   }
+  return bytes / (1024 * 1024);
 }
 
 export function itemCounts(): { total: number; active: number; ignored: number; starred: number } {

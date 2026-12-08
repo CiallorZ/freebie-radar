@@ -162,3 +162,24 @@ test("runCleanup dryRun：过期标记只统计不翻转", () => {
   assert.equal(itemStatus(idPast), "active");
   assert.equal(report.expiredMarked, 1);
 });
+
+test("dbSizeMb：主库 + WAL + SHM 合计，不存在的文件返回 0", async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { dbSizeMb } = await import("../src/server/retention.ts");
+  const dir = mkdtempSync(join(tmpdir(), "radar-dbsize-"));
+  try {
+    // 不存在的文件：0，不抛错
+    assert.equal(dbSizeMb(join(dir, "nope.db")), 0);
+    // 只有主库 2048 字节：2048 / 1048576 MB
+    const main = join(dir, "a.db");
+    writeFileSync(main, Buffer.alloc(2048));
+    assert.equal(dbSizeMb(main), 2048 / (1024 * 1024));
+    // 再补一个 1024 字节的 WAL：合计 3072 字节
+    writeFileSync(main + "-wal", Buffer.alloc(1024));
+    assert.equal(dbSizeMb(main), 3072 / (1024 * 1024));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
