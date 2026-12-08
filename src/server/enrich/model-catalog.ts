@@ -314,11 +314,16 @@ export function pinnedFetch(pinned: ResolvedAddress | readonly ResolvedAddress[]
       lookup: (_hostname, options, callback) => {
         // all:true 必须回全部地址：只回第一条会让「A 记录有 IPv6、服务只监听 IPv4」的
         // 部署直接连不上（改前由 fetch 自己解析时是会自动回退的）。
-        if (options.all) {
-          (callback as unknown as (err: null, addresses: ResolvedAddress[]) => void)(null, list);
-        } else {
-          (callback as unknown as (err: null, address: string, family: number) => void)(null, list[0]!.address, list[0]!.family);
-        }
+        // 回调必须异步：同步回会让 net 层在 undici 挂好错误处理前就开始建连，
+        // 全部地址都不可达时 AggregateError 会以 uncaughtException 逃出来——
+        // 探测失败本应只返回 ok:false，实际却会炸掉整个服务进程（测试里则炸掉整个文件）。
+        queueMicrotask(() => {
+          if (options.all) {
+            (callback as unknown as (err: null, addresses: ResolvedAddress[]) => void)(null, list);
+          } else {
+            (callback as unknown as (err: null, address: string, family: number) => void)(null, list[0]!.address, list[0]!.family);
+          }
+        });
       },
     },
   });
