@@ -542,7 +542,10 @@ test("GET /api/items 全分类 48h 窗口跨源折叠：cloud 分类同标题合
   assert.equal(relJson.items[0]!.source_id, "tg-cn-deals");
 });
 
-test("E8：/api/items/:id/related 不回传全文 content，详情接口仍回传全文", async () => {
+// E8（2026-12-08 跟进上游 v1.5.0）：related 在 selfhost 单机模式下回传整行（含正文，
+// 详情抽屉的上下文）；公开站游客仍只拿列表字段——那条口径由 tests/security.test.ts 的
+// 「游客可见性：/api/items/:id/related 不能拿隐藏分类，也不带正文」锁住。
+test("E8：/api/items/:id/related（selfhost）与详情接口都回传全文", async () => {
   run("DELETE FROM items");
   const nowIso = new Date().toISOString();
   const longContent = "正文全文。".repeat(500);
@@ -560,7 +563,7 @@ test("E8：/api/items/:id/related 不回传全文 content，详情接口仍回�
   const relRes = await app.request(`/api/items/${main.id}/related`);
   const relJson = (await relRes.json()) as { items: Array<Record<string, unknown>> };
   assert.equal(relJson.items.length, 1);
-  assert.equal("content" in relJson.items[0]!, false);
+  assert.ok((relJson.items[0]! as { content?: string }).content?.includes("正文全文"));
   assert.equal("raw" in relJson.items[0]!, false);
   const detailRes = await app.request(`/api/items/${main.id}`);
   const detailJson = (await detailRes.json()) as { content: string | null };
