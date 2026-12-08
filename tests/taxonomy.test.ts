@@ -10,13 +10,17 @@ const {
   CATEGORY_DESC,
   CATEGORY_GROUPS,
   CATEGORY_SET,
-  FREEBIE_CATEGORY_KEYS,
-  CHANNELS,
   NEWS_CATEGORY_LABEL,
   isCategory,
   categoryLabel,
-  channelExcluded,
 } = await import('../src/shared/taxonomy.ts');
+
+// 上游 v1.5.0 把频道定义移出 taxonomy.ts：见 src/shared/channels.ts。
+const {
+  FREEBIE_CATEGORY_KEYS,
+  DEFAULT_CHANNELS,
+  channelExcluded,
+} = await import('../src/shared/channels.ts');
 
 test('每个分类都有 label 与 desc，且无重复 key', () => {
   assert.equal(new Set(CATEGORY_KEYS).size, CATEGORY_KEYS.length);
@@ -51,9 +55,9 @@ test('categoryLabel：已知分类给中文名，空值兜底其它，未知 key
 
 test('真福利分类与频道 key 都是合法分类，exclude 语义一致', () => {
   for (const key of FREEBIE_CATEGORY_KEYS) assert.ok(isCategory(key), key);
-  const keys = CHANNELS.map((c) => c.key);
+  const keys = DEFAULT_CHANNELS.map((c) => c.key);
   assert.equal(new Set(keys).size, keys.length);
-  for (const c of CHANNELS) for (const key of c.categories) assert.ok(isCategory(key), c.key + ':' + key);
+  for (const c of DEFAULT_CHANNELS) for (const key of c.categories) assert.ok(isCategory(key), c.key + ':' + key);
   assert.deepEqual(channelExcluded('verified').sort(), ['course', 'lottery', 'offline', 'opensource', 'pan']);
   assert.deepEqual(channelExcluded('unknown-preset'), []);
 });
