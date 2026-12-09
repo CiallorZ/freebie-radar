@@ -869,6 +869,12 @@ function takeExternalQuota(key: string, limit: number, windowMs = 60_000): numbe
   return 0;
 }
 
+/** E15：/api/stats 短缓存。key 含查询串 + 访客身份（登录用户的 starred/unread 与屏蔽数因人而异）；无筛选 30 秒，有筛选 10 秒。 */
+const statsCache = new Map<string, { at: number; ttl: number; body: unknown }>();
+export function resetStatsCacheForTests(): void {
+  statsCache.clear();
+}
+
 export function registerApi(app: Hono) {
   registerSecurity(app);
   /**
@@ -1606,6 +1612,9 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.get("/api/stats", (c) => {
     const q = c.req.query();
     const viewer = identityOf(c);
+    const statsKey = JSON.stringify({ q, user: viewer.user?.id ?? null, mode: viewer.siteMode });
+    const statsHit = statsCache.get(statsKey);
+    if (statsHit && Date.now() - statsHit.at < statsHit.ttl) return c.json(statsHit.body);
     const queryScope: QueryScope = { userId: viewer.user?.id ?? null, publicMode: viewer.siteMode === "public" };
     const statsCutoff = new Date(Date.now() - 14 * 86_400_000).toISOString();
     const totals = get<{
@@ -1677,7 +1686,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         ? (get<{ n: number }>("SELECT COUNT(*) AS n FROM user_block_rules WHERE user_id = ? AND enabled = 1", pubUser)?.n ?? 0)
         : (get<{ n: number }>("SELECT COUNT(*) AS n FROM block_rules WHERE enabled = 1")?.n ?? 0);
 
-    return c.json({
+    const statsBody = {
       totals: {
         total: totals?.total ?? 0,
         active: totals?.active ?? 0,
@@ -1702,7 +1711,14 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
          FROM items WHERE status = 'active'`,
       ),
       features: { ai: aiEnabled, push: pushEnabled, pushChannel: config.pushChannel },
-    });
+    };
+    const statsTtl = hasChannelFilter ? 10_000 : 30_000;
+    if (statsCache.size >= 64) {
+      const oldest = statsCache.keys().next().value;
+      if (oldest !== undefined) statsCache.delete(oldest);
+    }
+    statsCache.set(statsKey, { at: Date.now(), ttl: statsTtl, body: statsBody });
+    return c.json(statsBody);
   });
 
   // ---- 推送设置 / 预览 / 记录 ----
