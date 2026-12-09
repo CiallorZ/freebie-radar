@@ -12,9 +12,15 @@ import {
 } from "./config.ts";
 import { createHttp } from "./http.ts";
 import { randomToken, signToken, timingSafeEqualStr, verifySignedToken } from "./crypto.ts";
-import { adminHostAllowed } from "./security.ts";
+import { adminHostAllowed, clientAddress, limitUserAction } from "./security.ts";
+import { burnPasswordCheck, clearPasswordFailures, hashPassword, passwordLockRemaining, registerPasswordFailure, validatePassword, verifyPassword } from "./password.ts";
+import { loginMethodsConfigured, loginWallActive } from "./login-wall.ts";
 import {
   admissionBlocked,
+  findLocalUser,
+  isPasswordUsernameConflict,
+  PASSWORD_USERNAME_CONFLICT,
+  setUserPassword,
   findUserByLinuxdoId,
   getAccessControl,
   getOnboarding,
@@ -29,18 +35,21 @@ const SESSION_TTL_MS = 30 * 86_400_000;
 
 export type AuthUser = {
   id: number;
-  linuxdoId: number;
+  /** 本地账号（账号密码登录）为 null */
+  linuxdoId: number | null;
   username: string;
   name: string | null;
   avatarUrl: string | null;
   trustLevel: number;
   rssToken: string;
   disabled: boolean;
+  /** 是否已设置密码（OAuth 账号可以后补，本地账号创建即有） */
+  hasPassword: boolean;
 };
 
 type UserRow = {
   id: number;
-  linuxdo_id: number;
+  linuxdo_id: number | null;
   username: string;
   name: string | null;
   avatar_url: string | null;
@@ -48,6 +57,8 @@ type UserRow = {
   disabled: number;
   rss_token: string;
   invited_by_id?: number | null;
+  password_hash?: string | null;
+  has_password?: number;
 };
 
 function toAuthUser(row: UserRow): AuthUser {
@@ -60,6 +71,7 @@ function toAuthUser(row: UserRow): AuthUser {
     trustLevel: row.trust_level,
     rssToken: row.rss_token,
     disabled: row.disabled === 1,
+    hasPassword: row.has_password === 1 || Boolean(row.password_hash),
   };
 }
 
@@ -118,7 +130,7 @@ function userFromSession(c: Context): AuthUser | null {
   const sid = getCookie(c, SESSION_COOKIE);
   if (!sid) return null;
   const row = get<UserRow & { expires_at: string }>(
-    `SELECT u.id, u.linuxdo_id, u.username, u.name, u.avatar_url, u.trust_level, u.disabled, u.rss_token, s.expires_at
+    `SELECT u.id, u.linuxdo_id, u.username, u.name, u.avatar_url, u.trust_level, u.disabled, u.rss_token, u.password_hash IS NOT NULL AS has_password, s.expires_at
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.id = ?`,
     sid,
@@ -321,7 +333,12 @@ export function registerAuthRoutes(app: Hono): void {
       suspendUserSessionsOnClose: id.access.suspendUserSessionsOnClose,
       minTrustLevel: id.access.minTrustLevel,
       oauthConfigured: linuxdoConfigured,
+      // 登录墙：前端据此决定「首屏只渲染登录页」。false 时前端行为与改动前一致。
+      loginRequired: loginWallActive(),
+      loginMethodsConfigured: loginMethodsConfigured(),
       githubConfigured,
+      // 本地账号（账号密码）登录：服务端始终支持，前端据此显示「账号密码」tab
+      passwordLogin: true,
       devMockEnabled,
       adminConfigured: Boolean(config.adminToken),
       adminLocked: id.adminLocked,
@@ -541,6 +558,80 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
 
   app.post("/api/auth/logout", (c) => {
     destroySession(c);
+    return c.json({ ok: true });
+  });
+
+  /**
+   * 账号密码登录（本地账号，linuxdo_id IS NULL）。
+   * 站点定位是「不开放注册」：本地账号只能由管理员创建，这里只做登录。
+   */
+  app.post("/api/auth/password/login", async (c) => {
+    const access = getAccessControl();
+    if (!access.loginEnabled) return c.json({ error: "站点当前已关闭登录" }, 403);
+    const body = (await c.req.json().catch(() => null)) as { username?: string; password?: string } | null;
+    const username = (body?.username ?? "").trim();
+    const password = body?.password ?? "";
+    if (!username || !password) return c.json({ error: "请输入用户名与密码" }, 400);
+
+    // 账号名与来源 IP 两个维度同时计失败：只看账号会被换 IP 撞库绕过，只看 IP 会误伤同一个出口的所有人
+    const keys = [`account:${username.toLowerCase()}`, `ip:${clientAddress(c)}`];
+    const lockedFor = passwordLockRemaining(keys);
+    if (lockedFor > 0) {
+      c.header("Retry-After", String(lockedFor));
+      return c.json({ error: `尝试次数过多，请 ${Math.ceil(lockedFor / 60)} 分钟后再试`, locked: true, retryAfter: lockedFor }, 429);
+    }
+
+    const row = findLocalUser(username);
+    if (!row || !row.password_hash) {
+      // 账号不存在也要走一遍真实 scrypt：否则响应时间就是「这个用户名有没有注册」的答案
+      await burnPasswordCheck(password);
+      registerPasswordFailure(keys);
+      return c.json({ error: "用户名或密码错误" }, 401);
+    }
+    if (!(await verifyPassword(password, row.password_hash))) {
+      registerPasswordFailure(keys);
+      return c.json({ error: "用户名或密码错误" }, 401);
+    }
+    // 密码正确之后才判封禁：先于校验返回「已停用」等于送一个用户名存在性探针
+    if (row.disabled === 1) return c.json({ error: "该账号已被站点停用" }, 403);
+
+    clearPasswordFailures(keys);
+    run("UPDATE users SET last_login_at = ? WHERE id = ?", new Date().toISOString(), row.id);
+    createSession(c, row.id);
+    const fresh = get<UserRow>("SELECT * FROM users WHERE id = ?", row.id);
+    return c.json({ ok: true, user: fresh ? toAuthUser(fresh) : null });
+  });
+
+  /**
+   * 设置 / 修改密码（需登录）。
+   * OAuth 账号第一次补密码不需要旧密码——当前会话本身就证明了身份；
+   * 已有密码（本地账号，或管理员重置过的账号）必须先验证旧密码。
+   */
+  app.post("/api/auth/password/set", async (c) => {
+    const id = identityOf(c);
+    if (!id.user) return c.json({ error: "需要登录" }, 401);
+    if (id.personalSuspended) return c.json({ error: "站点已暂停个人功能" }, 403);
+    const cooled = limitUserAction(c, id.user.id, "password-set", 5, 60_000);
+    if (cooled) return cooled;
+
+    const body = (await c.req.json().catch(() => null)) as { currentPassword?: string; newPassword?: string } | null;
+    const invalid = validatePassword(body?.newPassword);
+    if (invalid) return c.json({ error: invalid }, 400);
+
+    const row = get<{ password_hash: string | null }>("SELECT password_hash FROM users WHERE id = ?", id.user.id);
+    const current = row?.password_hash ?? "";
+    if (current) {
+      const given = body?.currentPassword ?? "";
+      if (!given) return c.json({ error: "请输入当前密码" }, 400);
+      if (!(await verifyPassword(given, current))) return c.json({ error: "当前密码不正确" }, 403);
+    }
+    try {
+      setUserPassword(id.user.id, await hashPassword(body!.newPassword!));
+    } catch (err) {
+      // 用户名在「能密码登录的账号」之间唯一：同名已被占用时 409，而不是 500
+      if (isPasswordUsernameConflict(err)) return c.json({ error: PASSWORD_USERNAME_CONFLICT }, 409);
+      throw err;
+    }
     return c.json({ ok: true });
   });
 

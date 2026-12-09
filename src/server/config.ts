@@ -112,6 +112,13 @@ export const config = {
 
   /** Session / 临时令牌签名密钥；留空则首次启动随机生成并写入 settings 表 */
   sessionSecret: str("SESSION_SECRET"),
+  /**
+   * 登录墙：只在 SITE_MODE=public 且配了任一登录方式时生效。
+   * selfhost 没有访客/成员之分，设了也会被忽略并打一条启动日志。
+   */
+  loginRequired: bool("LOGIN_REQUIRED", false),
+  /** 站点级只读 Feed Token；留空则首次启动生成并写入 settings 表 */
+  siteFeedToken: str("SITE_FEED_TOKEN"),
   /** 个人 Bot Token 加密密钥；留空则复用 sessionSecret 或自动生成 */
   tokenEncryptionKey: str("TOKEN_ENCRYPTION_KEY"),
 

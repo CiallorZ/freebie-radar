@@ -2,7 +2,9 @@ import type { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { catalogWithStatus, deleteProvider, exportAllProviders, exportProvider, importProviders, installCatalogEntry, listProviderRows, saveProvider, searchExternal, testProvider } from "./external/index.ts";
 import { all, get, run, tx, dbRevision, type SqlValue } from "./db.ts";
+import { randomToken } from "./crypto.ts";
 import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowed } from "./security.ts";
+import { hashPassword, validateLocalUsername, validatePassword } from "./password.ts";
 import { reconcileSourceCategory, getSourceHints, getManualClassification } from "./source-settings.ts";
 import { getClassificationSettings, readClassificationAudit, saveClassificationSettings } from "./classification-settings.ts";
 import { buildCategoryMultipliers, reorderByPreference } from "./personalize.ts";
@@ -28,6 +30,11 @@ import {
   setUserDisabled,
   toggleInviteCode,
   countUsers,
+  createLocalUser,
+  isPasswordUsernameConflict,
+  PASSWORD_USERNAME_CONFLICT,
+  setUserPassword,
+  usernameTaken,
 } from "./access.ts";
 import {
   detectTelegramChatIds,
@@ -46,6 +53,7 @@ import {
 import { buildRssXml, rssEtag, type RssItem } from "./rss.ts";
 import { checkForUpdate, getBuildInfo, getUpdateJob, hostUpdateCommand, runUpdate } from "./updater.ts";
 import { isPublicSite, siteMode } from "./config.ts";
+import { feedTokenAccepted, getSiteFeedToken, loginWallActive, loginWallReject, resetSiteFeedToken, siteFeedTokenSource } from "./login-wall.ts";
 import {
   addCustomRssSource,
   BUILTIN_SOURCE_IDS,
@@ -861,12 +869,20 @@ function takeExternalQuota(key: string, limit: number, windowMs = 60_000): numbe
   return 0;
 }
 
+/** E15：/api/stats 短缓存。key 含查询串 + 访客身份（登录用户的 starred/unread 与屏蔽数因人而异）；无筛选 30 秒，有筛选 10 秒；key 含 dbRevision，写库后即失效。 */
+const statsCache = new Map<string, { at: number; ttl: number; body: unknown }>();
+export function resetStatsCacheForTests(): void {
+  statsCache.clear();
+}
+
 export function registerApi(app: Hono) {
   registerSecurity(app);
   /**
    * 鉴权分层（顺序即优先级）：
    *   1. 采集回传：独立 INGEST_TOKEN，自己校验
    *   2. 登录/站点元信息：公开
+   *   2.5 登录墙（LOGIN_REQUIRED=1）：剩下的所有出口对未登录访客一律 401，
+   *       放行清单见 login-wall.ts 的 loginWallExemptPath——少一个出口就是后门。
    *   3. /api/me/*：必须登录，且站点没暂停个人功能
    *   4. 公开只读 GET
    *   5. 其余：仅 ADMIN_TOKEN（OAuth 登录不构成管理权限）
@@ -879,6 +895,10 @@ export function registerApi(app: Hono) {
 
     if (path.startsWith("/api/ingest")) return next();
     if (path.startsWith("/api/auth/") || path === "/api/site/bootstrap") return next();
+
+    // 登录墙：未登录访客连读接口都拿不到（管理员用 ADMIN_TOKEN 时不受影响）
+    const wall = loginWallReject(c, identity);
+    if (wall) return wall;
 
     if (path.startsWith("/api/me/")) {
       if (!identity.user) return c.json({ error: "需要登录", needLogin: true }, 401);
@@ -1592,6 +1612,9 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.get("/api/stats", (c) => {
     const q = c.req.query();
     const viewer = identityOf(c);
+    const statsKey = JSON.stringify({ q, user: viewer.user?.id ?? null, mode: viewer.siteMode, rev: dbRevision() });
+    const statsHit = statsCache.get(statsKey);
+    if (statsHit && Date.now() - statsHit.at < statsHit.ttl) return c.json(statsHit.body);
     const queryScope: QueryScope = { userId: viewer.user?.id ?? null, publicMode: viewer.siteMode === "public" };
     const statsCutoff = new Date(Date.now() - 14 * 86_400_000).toISOString();
     const totals = get<{
@@ -1663,7 +1686,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         ? (get<{ n: number }>("SELECT COUNT(*) AS n FROM user_block_rules WHERE user_id = ? AND enabled = 1", pubUser)?.n ?? 0)
         : (get<{ n: number }>("SELECT COUNT(*) AS n FROM block_rules WHERE enabled = 1")?.n ?? 0);
 
-    return c.json({
+    const statsBody = {
       totals: {
         total: totals?.total ?? 0,
         active: totals?.active ?? 0,
@@ -1688,7 +1711,14 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
          FROM items WHERE status = 'active'`,
       ),
       features: { ai: aiEnabled, push: pushEnabled, pushChannel: config.pushChannel },
-    });
+    };
+    const statsTtl = hasChannelFilter ? 10_000 : 30_000;
+    if (statsCache.size >= 64) {
+      const oldest = statsCache.keys().next().value;
+      if (oldest !== undefined) statsCache.delete(oldest);
+    }
+    statsCache.set(statsKey, { at: Date.now(), ttl: statsTtl, body: statsBody });
+    return c.json(statsBody);
   });
 
   // ---- 推送设置 / 预览 / 记录 ----
@@ -2462,6 +2492,51 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   app.get("/api/admin/users", (c) => c.json({ users: listUsers(Number(c.req.query("limit") ?? 200)) }));
 
+  /* 本地账号（账号密码登录）：站点不开放自助注册，账号只能由管理员在这里创建。 */
+  app.post("/api/admin/users/local", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { username?: string; password?: string } | null;
+    const username = (body?.username ?? "").trim();
+    const badName = validateLocalUsername(username);
+    if (badName) return c.json({ error: badName }, 400);
+    const badPassword = validatePassword(body?.password);
+    if (badPassword) return c.json({ error: badPassword }, 400);
+    if (usernameTaken(username)) return c.json({ error: "该用户名已被占用（OAuth 账号或本地账号）" }, 409);
+    let user;
+    try {
+      user = createLocalUser(username, await hashPassword(body!.password!));
+    } catch (err) {
+      // usernameTaken 拦的是全部用户名，这里兜住并发：两个人同时建同名账号时只有一个能成功
+      if (isPasswordUsernameConflict(err)) return c.json({ error: PASSWORD_USERNAME_CONFLICT }, 409);
+      throw err;
+    }
+    return c.json({ ok: true, user: { id: user.id, username: user.username } });
+  });
+
+  /**
+   * 管理员重置密码：带 password 就直接设成它；不带就生成一次性初始密码并**只回这一次**。
+   * 重置后该用户的旧密码立即失效（哈希被覆盖），已登录会话不强制下线——登录态与密码是两件事。
+   */
+  app.post("/api/admin/users/:id/password", async (c) => {
+    const id = Number(c.req.param("id"));
+    if (!Number.isInteger(id) || id <= 0) return c.json({ error: "用户 ID 无效" }, 400);
+    const body = (await c.req.json().catch(() => ({}))) as { password?: string } | null;
+    const given = (body?.password ?? "").trim();
+    if (given) {
+      const bad = validatePassword(given);
+      if (bad) return c.json({ error: bad }, 400);
+    }
+    const generated = given ? "" : randomToken(9).replace(/[^A-Za-z0-9]/g, "").slice(0, 12);
+    const password = given || generated;
+    try {
+      if (!setUserPassword(id, await hashPassword(password))) return c.json({ error: "用户不存在" }, 404);
+    } catch (err) {
+      // 给 OAuth 账号设密码时，用户名可能已经被另一个「能密码登录」的账号占用
+      if (isPasswordUsernameConflict(err)) return c.json({ error: PASSWORD_USERNAME_CONFLICT }, 409);
+      throw err;
+    }
+    return c.json({ ok: true, password: given ? undefined : password });
+  });
+
   app.patch("/api/admin/users/:id", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { disabled?: boolean };
     if (typeof body.disabled !== "boolean") return c.json({ error: "disabled required" }, 400);
@@ -2475,6 +2550,28 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body) return c.json({ error: "无效的请求体" }, 400);
     return c.json({ onboarding: saveOnboarding(body as never) });
+  });
+
+  /* 登录墙的站点级 Feed Token：读一次拿链接，POST 重置后旧链接立即失效。 */
+  app.get("/api/admin/site-feed-token", (c) => {
+    const token = getSiteFeedToken();
+    const origin = (config.publicBaseUrl || new URL(c.req.url).origin).replace(/\/+$/, "");
+    return c.json({
+      token,
+      source: siteFeedTokenSource(),
+      loginRequired: loginWallActive(),
+      url: `${origin}/rss.xml?token=${encodeURIComponent(token)}`,
+    });
+  });
+
+  app.post("/api/admin/site-feed-token", (c) => {
+    // 环境变量是站长显式配置的凭据：面板重置不了，也不要假装能重置
+    if (siteFeedTokenSource() === "env") {
+      return c.json({ error: "SITE_FEED_TOKEN 由环境变量管理，请在部署配置里修改", source: "env" }, 409);
+    }
+    const token = resetSiteFeedToken();
+    const origin = (config.publicBaseUrl || new URL(c.req.url).origin).replace(/\/+$/, "");
+    return c.json({ token, source: "settings", loginRequired: loginWallActive(), url: `${origin}/rss.xml?token=${encodeURIComponent(token)}` });
   });
 
   app.get("/api/admin/update/check", async (c) => {
@@ -2568,12 +2665,19 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   const publicFeed = (c: any) => {
     const q = c.req.query();
-    const limit = Math.min(Math.max(Number(q.limit ?? 50), 1), 100);
+    // 登录墙开启时站点级 Feed 只认 ?token=；已登录成员照常可读（站内 RSS 弹窗发的是无 token 链接）。
+    // 这里的判断和 /api/rss 共用：两个路由是同一个 handler，别只在一处加校验。
+    if (!feedTokenAccepted(c, { user: identityOf(c).user })) {
+      return c.json({ error: "login_required", loginRequired: true }, 401);
+    }
+    // token 是凭据，不进 selfUrl（否则订阅回显里会带出站点级 token）
+    const { token: _feedToken, ...feedQuery } = q;
+    const limit = Math.min(Math.max(Number(feedQuery.limit ?? 50), 1), 100);
     const rules = loadActiveBlockRules();
     // 公开 Feed 一律按**游客**口径取数：公开站隐藏版权敏感分类（guestHiddenClause），
     // 自建站没有游客概念，同一行代码自动退化成原来的行为。ETag/缓存头也按公开内容缓存。
-    const items = rssQuery(q, rules, { userId: null, publicMode: siteMode === "public" }, limit);
-    const qs = new URLSearchParams(q as Record<string, string>).toString();
+    const items = rssQuery(feedQuery, rules, { userId: null, publicMode: siteMode === "public" }, limit);
+    const qs = new URLSearchParams(feedQuery as Record<string, string>).toString();
     return sendFeed(
       c,
       items,

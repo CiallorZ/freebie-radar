@@ -656,6 +656,67 @@ const MIGRATIONS: Migration[] = [
     }
     conn.exec("CREATE INDEX IF NOT EXISTS idx_uis_user_liked ON user_item_states(user_id, liked)");
   },
+  /* v42：账号密码登录 —— 重建 users 表（上游 v41；我方 v41 已被点赞占用，顺延一位）。
+     `linuxdo_id INTEGER NOT NULL UNIQUE` 挡住了本地账号（没有 OAuth id），SQLite 又不能用
+     ALTER 去掉 NOT NULL / 追加 UNIQUE，所以走「新建表 → 复制 → drop → rename」。
+     必须处理外键：sessions / user_item_states / invite_redemptions / user_push_* 都
+     REFERENCES users(id)，DROP 父表在 foreign_keys=ON 时会失败或把子表连带删掉。
+     因此先关 foreign_keys（PRAGMA 在事务里无效，migrate() 本身不开事务），复制时**保留 id**
+     （外键只认 id，重新分配等于把所有关联打断），rename 后 foreign_key_check 确认无悬空引用。
+     守卫查 password_hash 列：测试会回拨 user_version 重跑，重建只能发生一次。 */
+  (conn) => {
+    const columns = conn.prepare("PRAGMA table_info(users)").all() as { name: string }[];
+    if (columns.some((column) => column.name === "password_hash")) {
+      // 守卫分支也要补齐两条部分唯一索引：迁移可能只跑到一半（老库刚加完列），
+      // 索引不在这里补，就只能等下一次重建表。
+      conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_local_username ON users(LOWER(username)) WHERE linuxdo_id IS NULL");
+      conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_password_username ON users(LOWER(username)) WHERE password_hash IS NOT NULL");
+      return;
+    }
+    conn.exec("PRAGMA foreign_keys = OFF");
+    try {
+      conn.exec("BEGIN IMMEDIATE");
+      conn.exec(`
+        CREATE TABLE users_v42 (
+          id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+          linuxdo_id          INTEGER UNIQUE,
+          username            TEXT NOT NULL,
+          name                TEXT,
+          avatar_url          TEXT,
+          trust_level         INTEGER NOT NULL DEFAULT 0,
+          disabled            INTEGER NOT NULL DEFAULT 0,
+          rss_token           TEXT NOT NULL UNIQUE,
+          invited_by_id       INTEGER,
+          created_at          TEXT NOT NULL,
+          last_login_at       TEXT NOT NULL,
+          password_hash       TEXT,
+          password_updated_at TEXT
+        );
+        INSERT INTO users_v42 (id, linuxdo_id, username, name, avatar_url, trust_level, disabled, rss_token, invited_by_id, created_at, last_login_at)
+          SELECT id, linuxdo_id, username, name, avatar_url, trust_level, disabled, rss_token, invited_by_id, created_at, last_login_at
+            FROM users;
+        DROP TABLE users;
+        ALTER TABLE users_v42 RENAME TO users;
+        -- 本地账号（没有 OAuth id）之间用户名唯一
+        CREATE UNIQUE INDEX idx_users_local_username ON users(LOWER(username)) WHERE linuxdo_id IS NULL;
+        -- 能密码登录的账号之间用户名唯一：OAuth 账号后补密码后也进这个集合，
+        -- 与「先设密码者占用该用户名」的语义一致（同名时后设者 409，见 auth.ts）
+        CREATE UNIQUE INDEX idx_users_password_username ON users(LOWER(username)) WHERE password_hash IS NOT NULL;
+      `);
+      const dangling = conn.prepare("PRAGMA foreign_key_check").all();
+      if (dangling.length) throw new Error(`users 重建后出现 ${dangling.length} 条悬空外键引用`);
+      conn.exec("COMMIT");
+    } catch (err) {
+      try {
+        conn.exec("ROLLBACK");
+      } catch {
+        /* 事务可能已经提交或不处于事务中 */
+      }
+      throw err;
+    } finally {
+      conn.exec("PRAGMA foreign_keys = ON");
+    }
+  },
 ];
 
 export function dbPath(): string {

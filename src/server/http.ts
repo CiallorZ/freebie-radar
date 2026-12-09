@@ -128,6 +128,19 @@ function retryDelayMs(res: HttpResponse | null, attempt: number): number {
 }
 
 async function viaCurl(url: string, opts: FetchOptions, timeoutMs: number, proxy = "", maxBytes: number = MAX_RESPONSE_BYTES): Promise<HttpResponse> {
+  // 先把默认头与调用方头合并（键统一小写、后写覆盖先写），再一次性交给 curl。
+  // 之前是"固定 -H 两个头 + 再 append opts.headers"，同一个头会出现两次：
+  // GitHub 的 token 端点在收到两个 accept 时返回 application/x-www-form-urlencoded，
+  // 而不是 application/json，导致 json() 里的 JSON.parse 直接失败（登录 #login-failed）。
+  const headers: Record<string, string> = {};
+  const setHeader = (k: string, v: string) => {
+    headers[k.toLowerCase()] = v;
+  };
+  setHeader("user-agent", DEFAULT_UA);
+  setHeader("accept-language", "zh-CN,zh;q=0.9,en;q=0.8");
+  setHeader("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.9,*/*;q=0.8");
+  for (const [k, v] of Object.entries(opts.headers ?? {})) setHeader(k, v);
+
   const args = [
     "-sS",
     "--compressed",
@@ -135,19 +148,13 @@ async function viaCurl(url: string, opts: FetchOptions, timeoutMs: number, proxy
     String(Math.max(1, Math.round(timeoutMs / 1000))),
     "--max-filesize",
     String(maxBytes),
-    "-A",
-    DEFAULT_UA,
-    "-H",
-    "accept-language: zh-CN,zh;q=0.9,en;q=0.8",
-    "-H",
-    "accept: text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.9,*/*;q=0.8",
     "-w",
     "\n__STATUS__%{http_code}\n__CT__%{content_type}\n__ETAG__%header{etag}\n__LM__%header{last-modified}\n__RA__%header{retry-after}\n__URL__%{url_effective}",
   ];
   if (opts.redirect !== "manual") args.push("-L", "--max-redirs", "5");
   if (proxy) args.push("-x", proxy);
   if ((opts.method ?? "GET") !== "GET") args.push("-X", opts.method!);
-  for (const [k, v] of Object.entries(opts.headers ?? {})) args.push("-H", `${k}: ${v}`);
+  for (const [k, v] of Object.entries(headers)) args.push("-H", `${k}: ${v}`);
   if (opts.body) args.push("--data-binary", opts.body);
   args.push(url);
 

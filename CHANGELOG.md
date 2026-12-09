@@ -1,6 +1,34 @@
 # 变更记录
 
 
+## v1.6.0 — 2026-12-08
+
+### 登录体系：三种登录方式、可选登录墙、首次导览
+
+这一版把「谁能看这个站」变成可配置的，并给新部署加了一次性导览。
+
+- **登录墙（`LOGIN_REQUIRED`）**：开启后公开读接口要求登录；站点级 Feed Token
+  （`SITE_FEED_TOKEN`）让 RSS 读者用一处 token 继续订阅。两者都不配时行为与之前
+  完全一致——演示站就停在这个状态，这是预期
+- **本地账号密码登录**：除 linuxdo OAuth 与 GitHub 之外的第三条路。v41 迁移重建
+  `users` 表，新增 `password_hash` 与 `password_updated_at`，并补两条部分唯一索引
+  （`password_hash IS NOT NULL` 时才约束用户名）。同名语义定死为「先设密码者占用」：
+  后设者捕获 UNIQUE 冲突返回 409，原账号不受影响。OAuth 账号后补密码与纯本地账号
+  走同一套查找（`password_hash IS NOT NULL`），大小写不敏感不变。迁移期间关外键检查，
+  老库回拨重跑仍幂等
+- **首次部署导览**：聚光灯式分步导览。空计划不写 `seen`、手动重放优先、计划随首屏
+  生长；登录墙开启时不挡站长入口
+- **访问日志脱敏**：`token` 一类查询参数不再原样写进日志
+
+修复：
+
+- GitHub 登录 `#login-failed`：`viaCurl` 同时发了两个 `accept` 头，GitHub 因此回
+  form-encoded 而不是 JSON（#34）
+- Release workflow 的「生成发版日志」不再中断：认得出 Actions 里的 `owner/repo` 形式
+
+迁移：v41（重建 `users` 表）。升级前备份 `data/`——旧镜像不认新表结构，回滚必须
+同时恢复数据并切回旧镜像。
+
 ## v1.5.0 — 2026-12-07
 
 ### 加固：AI 出站地址校验补上 DNS pinning，回落路径与请求体收口

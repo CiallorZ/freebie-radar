@@ -1,7 +1,6 @@
 name: Release
 
-# tag 一推就建 Release：正文由 scripts/release-notes.mjs 生成（官方骨架 + CHANGELOG 中文分节
-# + 贡献者归属），不再手写。手动补旧版本可以本地跑脚本再 gh release edit。
+# tag 一推就建 Release：生成且校验中文正文后发布。手动补旧版本可本地跑脚本再 gh release edit。
 on:
   push:
     tags: ["v*"]
@@ -31,6 +30,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/release-notes.mjs --tag "$GITHUB_REF_NAME" --out "$RUNNER_TEMP/notes.md"
+
+      - name: 校验发版日志格式
+        run: node scripts/release-notes.mjs --tag "$GITHUB_REF_NAME" --check "$RUNNER_TEMP/notes.md"
 
       - name: 建或更新 Release
         env:

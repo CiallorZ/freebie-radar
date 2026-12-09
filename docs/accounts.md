@@ -45,6 +45,71 @@ SESSION_SECRET=
   2. 直接登录 → 回调发现是新用户且没带码 → 跳回前端补码（10 分钟签名凭证，过期需重新登录）
 - 老用户永远免码；`停止新注册` 只拦新用户
 
+## 3.5 账号密码登录（本地账号）
+
+除了 LINUX DO / GitHub OAuth，站点还支持**账号密码登录**：没有第三方 id、只有用户名与密码的本地账号，或者给已有 OAuth 账号后补一个密码。适合「不想让成员必须注册某个平台」的部署，也是纯内网/自托管的默认登录方式。
+
+判定口径是 **`password_hash IS NOT NULL`**（不再看 `linuxdo_id IS NULL`）：OAuth 账号在「我的 → 账号与密码」里设了密码之后，同样可以在「账号密码」tab 登录，两套入口并存。
+
+### 怎么建账号
+
+站点**不开放自助注册**（定位就是「不开放注册」）。本地账号只有两条来路：
+
+1. 管理区 → 站点设置 → 已注册用户：`POST /api/admin/users/local`（面板上也能建），用户名 `3~32` 位 `[A-Za-z0-9_.-]`，初始密码 `8~128` 位。
+2. 管理员给已有 OAuth 账号补一个密码：`POST /api/admin/users/:id/password`（不传 `password` 时生成一次性初始密码，只返回这一次）。
+
+登录入口在登录弹窗/登录页的「账号密码」tab；登录成功后与 OAuth 完全同权（同一个 `sessions` 表、同一套个人状态）。
+
+### 安全细节
+
+| 项 | 做法 |
+| --- | --- |
+| 哈希 | `node:crypto` 的 `scrypt`，`N=16384 r=8 p=1`（OWASP 下限，16 MiB 内存），每用户 16 字节随机 salt，格式 `scrypt$N$r$p$salt$hash` |
+| 校验 | `timingSafeEqual`；参数跟着哈希存，以后调参不用迁移老密码 |
+| 账号不存在 | 也走一遍真实 scrypt（`burnPasswordCheck`），否则响应快慢就是「这个用户名有没有注册」的答案 |
+| 失败限流 | 同一账号 **或** 同一 IP 5 分钟内 10 次失败 → 锁 5 分钟，返回 `429` + `Retry-After`（内存计数，进程重启即清零） |
+| 密码规则 | 8~128 字符；`disabled=1` 的账号密码正确也拒绝登录（403） |
+| 先校验后判封禁 | 先验密码再返回「已停用」，避免把封禁状态变成用户名探针 |
+
+### 改密码
+
+- 已登录用户在「我的」页顶部「账号与密码」里改：`POST /api/auth/password/set`。
+- **已有密码必须验证旧密码**；OAuth 账号第一次设置密码不需要（当前会话本身就证明身份）。
+- 管理员重置会直接覆盖哈希：旧密码立即失效，但已登录的会话不会被踢（登录态与密码是两件事）。
+
+### v42 迁移（老库升级；上游 v41，我方顺延）
+
+`linuxdo_id` 原来是 `INTEGER NOT NULL UNIQUE`，挡住本地账号；SQLite 又不能去掉 `NOT NULL` 或追加 `UNIQUE`，所以 v42 走**重建表**：
+
+```
+新建 users_v42（linuxdo_id 可空 + password_hash + password_updated_at）
+  → 复制全部行（保留 id）
+  → DROP TABLE users
+  → ALTER TABLE users_v42 RENAME TO users
+  → CREATE UNIQUE INDEX idx_users_local_username    ON users(LOWER(username)) WHERE linuxdo_id IS NULL
+  → CREATE UNIQUE INDEX idx_users_password_username ON users(LOWER(username)) WHERE password_hash IS NOT NULL
+  → PRAGMA foreign_key_check 确认无悬空引用
+```
+
+要点（踩过就知道为什么不能省）：
+
+- `sessions` / `user_item_states` / `invite_redemptions` / `user_push_*` 都 `REFERENCES users(id)`，重建期间必须 `PRAGMA foreign_keys = OFF`（在事务外设置，事务里设置是空操作），否则 `DROP TABLE` 会失败或把子表级联删掉。
+- 复制时**保留 id**：外键只认 id，重新分配等于把所有关联打断。
+- 两条 `LOWER(username)` 的**部分唯一索引**，各管一段：
+  - `idx_users_local_username`（`WHERE linuxdo_id IS NULL`）：本地账号之间不重名，OAuth 账号不参与；
+  - `idx_users_password_username`（`WHERE password_hash IS NOT NULL`）：**能密码登录的账号**之间不重名——OAuth 账号后补密码后就进这个集合。
+- 同名语义定死为「**先设密码者占用**」：OAuth 账号设密码或管理员重置密码时，若这个用户名已被另一个能密码登录的账号占用，返回 `409`（`该用户名已被其他账号用于密码登录，请换一个用户名或联系管理员`），原账号的密码不受影响。
+- 迁移可重复执行：守卫查 `password_hash` 列是否存在，测试会回拨 `PRAGMA user_version` 验一遍。
+- 升级后老会话照常有效（`sessions` 行没动），ID 不变。
+
+### 常见问题
+
+**Q：能不能加「注册」按钮？** 不加。账号要么由管理员创建，要么走邀请码 + OAuth；开放注册会让 AI 一审成本与滥用风险直接暴露给公网。
+
+**Q：本地账号的用户名和 OAuth 用户名会冲突吗？** 分两种情况：OAuth 账号**没设密码**时用户名只是展示字段，可以和本地账号同名；**一旦某个账号设了密码**（本地账号，或 OAuth 账号后补密码），它就占用了这个用户名，另一个账号再设同名密码会 `409`。用同一手机号/邮箱做唯一键是另一件事，这里没做。
+
+**Q：忘记密码怎么办？** 管理员在「已注册用户」里重置，或直接在服务器上改 `users.password_hash`（不推荐）；没有邮件找回。
+
 ## 4. 个人状态隔离是怎么做的
 
 - 公开站下 `/api/items`、`/api/stats`、条目详情、日报都会按当前登录用户的 `user_item_states` 过滤
@@ -93,6 +158,15 @@ SESSION_SECRET=
 - 前端按 `radar_onboarding_seen_v<version>` 记一次
 - 站长点「保存并重新弹出」时版本号 +1，所有访客下次进站会重新看到
 - 引导卡片按站点形态动态显示（访客隔离 / 登录与个人 Bot / RSS）
+
+### 首次部署的聚光灯导览
+
+除了弹窗式公告，还有一个**分步聚光灯导览**（频道 → 排序与视图 → 筛选条 → 搜索 → RSS → 推送/Bot），首次部署进站会自动走一遍：
+
+- 走完/跳过/按 `Esc` 后记 `radar_tour_seen_v<tourVersion>`，之后不再自动弹；后台「站点设置 → 入站公告与新手引导 → 重置导览（所有人重看）」会把 `tourVersion` +1，所有人下次进站重看一次（`bumpVersion` 也会顺带递增导览版本）。
+- 自建站、或没开登录墙的公开站才自动开始；开了登录墙的公开站里访客只看得到登录页，导览只留给站长在后台手动「查看导览」。
+- 目标元素用 `data-tour="..."` 属性定位，元素不存在就当步跳过（移动端只有频道/工具栏/搜索/账号这些在场，步数会少于 6 步）；不做代替用户点击、不写库、不跳外链。
+- `tourEnabled=false` 可整体关掉；`Esc` 关闭、`Tab` 焦点锁在气泡内、`aria-live` 播报步骤、`prefers-reduced-motion` 下关闭过渡与呼吸动画。
 
 ## 8. 版本检测与一键更新
 
@@ -176,3 +250,29 @@ GitHub OAuth App 里的 Redirect URI 必须与上面**逐字符一致**（末尾
 带 `X-Radar-Secret` 头（填了校验密钥时）。可直接对接 Bark、飞书、钉钉、Slack、自建服务。
 
 **QQ 为什么不用官方 Bot**：QQ 官方机器人只有被动回复（必须带 `msg_id`，同一条最多回 5 条），没有主动推送通道，定时推福利做不到。可行路径是 NapCat / Lagrange 这类 OneBot 实现，它们暴露 HTTP 接口，填成 webhook 地址即可。
+
+## 12. 登录墙（`LOGIN_REQUIRED`）与站点级 Feed Token
+
+公开站默认「不登录也能读，只是看不到隐藏分类」。想让内容对搜索引擎之外的匿名访客完全不可见，开登录墙：
+
+```env
+SITE_MODE=public
+LOGIN_REQUIRED=1
+LINUXDO_CLIENT_ID=...       # 任一登录方式即可（LINUX DO / GitHub）
+LINUXDO_CLIENT_SECRET=...
+SITE_FEED_TOKEN=            # 留空：首次启动生成并写入 settings 表
+```
+
+- 生效条件：`SITE_MODE=public` **且** 配了任一登录方式。`selfhost` 下忽略（启动日志会写明），因为自建站没有「访客」这个概念。
+- 未登录访客：首屏只渲染登录页（OAuth 按钮 + 邀请码入口），列表、频道、统计一个都不渲染；`/api/items`、`/api/stats`、`/api/hot`、`/api/digests`、`/api/digests/:date`、`/api/taxonomy`、`/api/export`、`/api/items/:id`、`/api/items/:id/related` 等读接口一律 `401 {"error":"login_required","loginRequired":true}`。
+- 放行：`/api/auth/*`（含 `/api/auth/check`、OAuth 回调、`/api/auth/dev-login`）、`/api/site/bootstrap`、`/api/ingest`（自带 `INGEST_TOKEN`）、`/health`、静态资源，以及持 `ADMIN_TOKEN` 的管理员。守卫只有 `src/server/login-wall.ts` 一处实现，新读接口默认被挡。
+- 前端拿到 `loginRequired` 是走 `/api/site/bootstrap`：前端据此决定「首屏只渲染登录页」，不需要额外接口。
+
+Feed：
+
+- 开启登录墙时 `/rss.xml`（含别名 `/api/rss`）只认 `?token=<站点级 token>`；无 token / 错 token 的未登录请求 401，token 正确 200。已登录成员不需要 token。
+- token 来源优先级：`SITE_FEED_TOKEN` 环境变量 → `settings.site_feed_token`（没有就生成一把写进去）。管理区和面板都能重置，但环境变量接管时面板重置会返回 409（`SITE_FEED_TOKEN` 由部署配置管理）。
+- 重置立即生效：token 每个请求现读，进程内没有缓存；已分发的订阅链接需要重新分发。
+- 关闭 `LOGIN_REQUIRED` 时 `/rss.xml` 行为完全不变（不带 token 也能读）。
+
+> 为什么不做第三种 `SITE_MODE`：`siteMode === "public"` 在代码里有二十多处判断，改枚举会顺手改掉「游客口径」「个人状态隔离」等既有语义。登录墙只是 public 之上的一个开关，关掉时逐条回到改动前。

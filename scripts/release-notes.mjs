@@ -2,13 +2,13 @@
 /**
  * 生成 GitHub Release 正文。
  *
- * 骨架用 GitHub 官方格式（## What's Changed / ## New Contributors / **Full Changelog**），
- * 另外补三块仓库自己的东西：CHANGELOG 对应版本的中文分节、贡献者计数、镜像标签。
+ * 用 CHANGELOG 的分节与 git 提交生成统一的中文正文，也可独立校验待发布的文件。
  *
  * 用法：
  *   node scripts/release-notes.mjs --tag v1.4.0
  *   node scripts/release-notes.mjs --tag v1.4.0 --out notes.md
  *   node scripts/release-notes.mjs --tag v1.4.0 --prev v1.3.1   # 手动指定对比基线
+ *   node scripts/release-notes.mjs --tag v1.4.0 --check notes.md
  *
  * 归属规则（谁算贡献者、谁算机器人、谁算首次贡献）见 docs/release.md。
  */
@@ -27,26 +27,35 @@ const SKIP_SUBJECT = /^(chore\(release\)|chore:\s*(release|bump)|Release\s+v?\d)
 const IMAGE = "zichuanlan/freebie-radar";
 let preferredCache = null; // 懒加载：登录名大小写偏好表，见 canonicalLogin
 
-const opts = parseArgs(process.argv.slice(2));
-const tag = opts.tag || process.env.GITHUB_REF_NAME || "";
-if (!tag) die("缺少 --tag（或环境变量 GITHUB_REF_NAME）");
+let owner, repo;
 
-const { owner, repo } = repoSlug();
-const prev = opts.prev ? opts.prev : nearestTag(`${tag}^`);
-const version = normalizeVersion(tag);
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const tag = opts.tag || process.env.GITHUB_REF_NAME || "";
+  if (!tag) die("缺少 --tag（或环境变量 GITHUB_REF_NAME）");
 
-const changelog = changelogSection(version);
-const commits = commitsIn(prev ? `${prev}..${tag}` : tag);
-const contributors = collectContributors(commits);
-const newContributors = findNewContributors(commits, prev);
+  const changelog = changelogSection(readFileSync(path.join(ROOT, "CHANGELOG.md"), "utf8"), tag);
+  if (opts.check) {
+    if (typeof opts.check !== "string") die("--check 需要指定正文文件");
+    validateReleaseNotes(readFileSync(path.resolve(ROOT, opts.check), "utf8"), tag, changelog);
+    process.stderr.write(`正文格式校验通过：${tag}\n`);
+    return;
+  }
 
-const body = render({ tag, prev, commits, contributors, newContributors, changelog });
+  ({ owner, repo } = repoSlug());
+  const prev = opts.prev ? opts.prev : nearestTag(`${tag}^`);
+  const commits = commitsIn(prev ? `${prev}..${tag}` : tag);
+  const contributors = collectContributors(commits);
+  const newContributors = findNewContributors(commits, prev);
+  const body = render({ tag, prev, commits, contributors, newContributors, changelog });
+  validateReleaseNotes(body, tag, changelog);
 
-if (opts.out) {
-  writeFileSync(path.resolve(ROOT, opts.out), body + "\n", "utf8");
-  process.stderr.write(`已写入 ${opts.out}（${body.split("\n").length} 行）\n`);
-} else {
-  process.stdout.write(body + "\n");
+  if (opts.out) {
+    writeFileSync(path.resolve(ROOT, opts.out), body + "\n", "utf8");
+    process.stderr.write(`已写入 ${opts.out}（${body.split("\n").length} 行）\n`);
+  } else {
+    process.stdout.write(body + "\n");
+  }
 }
 
 /* ---------------------------------------------------------------- git 读取 */
@@ -86,28 +95,81 @@ function repoSlug() {
 
 /* ------------------------------------------------------- CHANGELOG 与提交 */
 
-function normalizeVersion(value) {
-  const match = /v?(\d+\.\d+\.\d+)/.exec(value);
-  return match ? match[1] : value;
+const VERSION_FIRST = /^##\s+v?(\d+\.\d+\.\d+)\s*[—–－﹣-]\s*(\d{4}-\d{2}-\d{2})$/;
+const DATE_FIRST = /^##\s+(\d{4}-\d{2}-\d{2})\s*[·・･‧．.]\s*v?(\d+\.\d+\.\d+)$/;
+const CHANGE_HEADINGS = ["新增", "修复", "其他 / 内部改动"];
+
+export function changelogSection(markdown, tag) {
+  const version = /^v(\d+\.\d+\.\d+)$/.exec(tag)?.[1];
+  if (!version) throw new Error(`无效的版本标签 ${tag}（需为 vX.Y.Z）`);
+
+  const lines = markdown.split(/\r?\n/);
+  let date;
+  const start = lines.findIndex((line) => {
+    const heading = line.trim();
+    const modern = VERSION_FIRST.exec(heading);
+    const legacy = DATE_FIRST.exec(heading);
+    if ((modern?.[1] ?? legacy?.[2]) !== version) return false;
+    date = modern?.[2] ?? legacy?.[1];
+    return true;
+  });
+  if (start === -1) throw new Error(`CHANGELOG.md 找不到 ${tag} 对应的版本标题`);
+
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => /^##\s/.test(line.trimStart()));
+  return { date, notes: formatChangelog(end === -1 ? rest : rest.slice(0, end), tag) };
 }
 
-/** 取 CHANGELOG 里 `## 2026-12-06 · v1.4.0` 到下一个 `## ` 之间的正文 */
-function changelogSection(ver) {
-  let lines;
-  try {
-    lines = readFileSync(path.join(ROOT, "CHANGELOG.md"), "utf8").split(/\r?\n/);
-  } catch {
-    return null;
+function formatChangelog(lines, tag) {
+  const intro = [];
+  const sections = [];
+  let body = intro;
+  for (const line of lines) {
+    const heading = /^ {0,3}###[ \t]+(\S.*?)\s*$/.exec(line)?.[1];
+    const label = /^(新增|修复|其他|内部改动)[：:][ \t]*$/.exec(line)?.[1];
+    const migration = /^迁移[：:]/.test(line);
+    if (heading || label || migration) {
+      body = migration ? [line] : [];
+      sections.push({ heading, title: heading ?? label ?? "迁移", body });
+    } else {
+      body.push(line);
+    }
   }
-  const start = lines.findIndex((line) => {
-    const match = /^##\s+(.*?)\s*·\s*v?(\d+\.\d+\.\d+)\s*$/.exec(line);
-    return Boolean(match) && match[2] === ver;
-  });
-  if (start === -1) return null;
-  const rest = lines.slice(start + 1);
-  const end = rest.findIndex((line) => /^##\s/.test(line));
-  const slice = (end === -1 ? rest : rest.slice(0, end)).join("\n");
-  return slice.replace(/^\s*\n/, "").replace(/\s+$/, "") || null;
+  const first = sections.find((section) => section.heading);
+  if (!first) throw new Error(`CHANGELOG.md 的 ${tag} 没有 ### 小节`);
+
+  const highlight = CHANGE_HEADINGS.includes(first.title)
+    ? first.body.find((line) => line.trim())?.trim().replace(/^[-*+]\s+/, "") || first.title
+    : first.title.replace(/^(?:新增|修复|功能|加固|其他)[：:]\s*/, "");
+  const summary = takeSummary(intro) ?? takeSummary(first.body) ??
+    (/[。！？.!?]$/.test(highlight) ? highlight : `${highlight}。`);
+  const groups = [[], [], []];
+  const remainingIntro = intro.join("\n").trim();
+  if (remainingIntro) groups[2].push(remainingIntro);
+  for (const section of sections) {
+    const group = /^(修复|加固)/.test(section.title) ? 1
+      : /^(其他|内部|性能|运维|维护|文档|测试|实测|迁移|已知)/.test(section.title) ? 2 : 0;
+    const title = section.heading && section.heading !== CHANGE_HEADINGS[group] ? `#### ${section.heading}` : "";
+    const content = [title, section.body.join("\n").trim()].filter(Boolean).join("\n\n");
+    if (content) groups[group].push(content);
+  }
+
+  const notes = [summary];
+  for (const [index, title] of CHANGE_HEADINGS.entries()) {
+    if (index < 2 || groups[index].length) {
+      notes.push(`### ${title}`, groups[index].join("\n\n") || "- 无。");
+    }
+  }
+  return notes.join("\n\n");
+}
+
+function takeSummary(lines) {
+  const index = lines.findIndex((line) => line.trim());
+  if (index === -1 || lines[index + 1]?.trim()) return null;
+  const line = lines[index].trim();
+  if (/^(?:[-*+#]|\d+\.)\s/.test(line) || !/[。！？.!?]$/.test(line)) return null;
+  lines.splice(index, 1);
+  return line;
 }
 
 function commitsIn(range) {
@@ -226,16 +288,10 @@ function render({ tag: currentTag, prev: base, commits, contributors, newContrib
   // 维护者看自己的 release 时满屏黄块
   const others = contributors.filter((contributor) => contributor.login !== owner);
 
-  lines.push("## What's Changed");
-  if (changelog) lines.push("", changelog);
-  if (commits.length) {
-    lines.push("", "### 提交", "");
-    for (const commit of commits) {
-      const ref = commit.pr ? `#${commit.pr}` : commit.sha.slice(0, 7);
-      const url = commit.pr ? `${baseUrl}/pull/${commit.pr}` : `${baseUrl}/commit/${commit.sha}`;
-      const author = commit.login === owner ? "" : ` — @${commit.login}`;
-      lines.push(`* ${commit.subject}${author} · [${ref}](${url})`);
-    }
+  lines.push(`## ${currentTag} — ${changelog.date}`, "", changelog.notes, "", "### 提交", "");
+  for (const commit of commits) {
+    const author = commit.login === owner ? "" : ` — @${commit.login}`;
+    lines.push(`* ${commit.subject}${author} · [${commit.sha.slice(0, 7)}](${baseUrl}/commit/${commit.sha})`);
   }
 
   if (others.length) {
@@ -243,12 +299,12 @@ function render({ tag: currentTag, prev: base, commits, contributors, newContrib
     for (const contributor of others) {
       lines.push(`* @${contributor.login} · ${contributor.count} 次提交`);
     }
-  }
-
-  if (newContributors.length) {
-    lines.push("", "## New Contributors", "");
-    for (const contributor of newContributors) {
-      lines.push(`* @${contributor.login} made their first contribution in [${contributor.ref}](${contributor.url})`);
+    const first = newContributors.filter((contributor) => contributor.login !== owner);
+    if (first.length) {
+      lines.push("", "### 首次贡献", "");
+      for (const contributor of first) {
+        lines.push(`* @${contributor.login} · 首次贡献 [${contributor.ref}](${contributor.url})`);
+      }
     }
   }
 
@@ -260,7 +316,35 @@ function render({ tag: currentTag, prev: base, commits, contributors, newContrib
       : `**Full Changelog**: ${baseUrl}/releases/tag/${currentTag}`,
   );
 
-  return lines.join("\n").replace(/\n{3,}/g, "\n\n");
+  return lines.join("\n");
+}
+
+export function validateReleaseNotes(body, tag, changelog) {
+  const lines = body.trimEnd().split(/\r?\n/);
+  if (lines[0] !== `## ${tag} — ${changelog.date}`) throw new Error(`正文缺少独立的 ${tag} 版本标题`);
+  if (lines.some((line) => /^-{3,}$/.test(line.trim()))) throw new Error("正文不能包含 --- 分割线");
+
+  const commits = lines.indexOf("### 提交");
+  const image = lines.indexOf("## 镜像");
+  if (commits === -1) throw new Error("正文缺少独立的 ### 提交 标题");
+  if (image <= commits) throw new Error("正文缺少独立的 ## 镜像 标题或顺序错误");
+  if (!/^\*\*Full Changelog\*\*: https:\/\/\S+$/.test(lines.at(-1))) {
+    throw new Error("正文末尾缺少独立的 **Full Changelog** 链接");
+  }
+  if (lines.slice(image + 1, -1).join("\n").trim() !== `\`${IMAGE}:${tag}\``) {
+    throw new Error(`正文缺少 ${tag} 镜像标签`);
+  }
+  if (lines.slice(1, commits).join("\n").trim() !== changelog.notes) {
+    throw new Error("正文未完整保留 CHANGELOG.md 小节");
+  }
+
+  const contributors = lines.indexOf("## 贡献者");
+  const end = contributors > commits && contributors < image ? contributors : image;
+  for (const line of lines.slice(commits + 1, end)) {
+    if (line.trim() && (!line.startsWith("* ") || /(?:^|\s)\* +/.test(line.slice(2)))) {
+      throw new Error("### 提交 段落必须每行一条，不能把多条提交挤在同一行");
+    }
+  }
 }
 
 /* ---------------------------------------------------------------- 小工具 */
@@ -285,4 +369,12 @@ function parseArgs(argv) {
 function die(message) {
   process.stderr.write(`release-notes: ${message}\n`);
   process.exit(1);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    main();
+  } catch (error) {
+    die(error.message);
+  }
 }

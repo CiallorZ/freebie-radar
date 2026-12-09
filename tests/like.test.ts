@@ -109,7 +109,9 @@ test("迁移：老库重跑 v40 会补回 liked 列，默认 0 且可重复执�
   // 模拟加列之前的老库：删索引、删列，把 user_version 回拨到 v40 之前
   db.run("DROP INDEX IF EXISTS idx_uis_user_liked");
   db.run("ALTER TABLE user_item_states DROP COLUMN liked");
-  db.run(`PRAGMA user_version = ${latest - 1}`);
+  // 迁移是 append-only 的：v40（liked）的编号不会变，固定回拨到 39 比 latest-1 稳
+  // （latest-1 在新增 v41 之后会指到 v40，只重跑 v41，liked 就补不回来了）
+  db.run("PRAGMA user_version = 39");
   db.migrate();
 
   const column = db.get<{ name: string; nn: number; dflt_value: string }>(

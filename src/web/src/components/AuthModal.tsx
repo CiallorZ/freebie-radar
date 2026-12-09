@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, Github, Loader2, LogIn, Ticket, X } from "lucide-react";
+import { AlertTriangle, Github, KeyRound, Loader2, LogIn, Ticket, X } from "lucide-react";
 import type { Bootstrap } from "../lib/session.ts";
 import { t } from "../lib/i18n.ts";
 import { Dialog } from "./Dialog.tsx";
 
-const HASH_MESSAGES: Record<string, string> = {
+export const HASH_MESSAGES: Record<string, string> = {
   "login-disabled": t("站点当前已关闭登录"),
   "login-unconfigured": t("站点还没配置 LINUX DO 登录凭据"),
   "login-failed": t("登录失败，请重试"),
@@ -31,6 +31,10 @@ export function AuthModal({
 }) {
   const [inviteMode, setInviteMode] = useState(initialHash === "invite-required");
   const [invite, setInvite] = useState("");
+  // 账号密码登录（本地账号）：有 OAuth 时默认停在 OAuth，纯本地部署直接给密码表单
+  const [mode, setMode] = useState<"oauth" | "password">("oauth");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(
     initialHash ? (HASH_MESSAGES[initialHash] ?? null) : null,
@@ -65,6 +69,30 @@ export function AuthModal({
         setError(data.error ?? data.message ?? null);
         return;
       }
+      onDone();
+    } catch {
+      setError(t("网络异常，请重试"));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const submitPassword = async () => {
+    if (!username.trim() || !password) return;
+    setBusy("password");
+    setError(null);
+    try {
+      const res = await fetch("/api/auth/password/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: username.trim(), password }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string; locked?: boolean };
+      if (!res.ok) {
+        setError(data.error ?? t("登录失败，请重试"));
+        return;
+      }
+      setPassword("");
       onDone();
     } catch {
       setError(t("网络异常，请重试"));
@@ -159,7 +187,71 @@ export function AuthModal({
             </>
           ) : (
             <>
-              {boot.loginEnabled ? (
+              {/* 两种登录方式并列：OAuth 与本地账号密码（账号只能由站长创建） */}
+              {boot.loginEnabled && (
+                <div role="tablist" aria-label={t("登录方式")} className="flex gap-1 rounded-lg border border-ink-200 bg-surface-hover p-0.5">
+                  {(["oauth", "password"] as const).map((key) => (
+                    <button
+                      key={key}
+                      type="button"
+                      role="tab"
+                      aria-selected={mode === key}
+                      onClick={() => {
+                        setMode(key);
+                        setError(null);
+                      }}
+                      className={
+                        "flex-1 rounded-md px-2 py-1.5 text-[12px] font-medium transition-colors " +
+                        (mode === key ? "bg-surface text-ink-950 shadow-sm" : "text-ink-600 hover:text-ink-900")
+                      }
+                    >
+                      {key === "oauth" ? t("OAuth 登录") : t("账号密码")}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {boot.loginEnabled && mode === "password" ? (
+                <form
+                  className="space-y-2.5"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void submitPassword();
+                  }}
+                >
+                  <label className="block">
+                    <span className="text-[12px] font-medium text-ink-700">{t("用户名")}</span>
+                    <input
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      autoComplete="username"
+                      autoFocus
+                      maxLength={32}
+                      className="mt-1 w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-2 text-[13px] text-ink-950 outline-none focus:border-accent"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-[12px] font-medium text-ink-700">{t("密码")}</span>
+                    <input
+                      type="password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      autoComplete="current-password"
+                      maxLength={128}
+                      className="mt-1 w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-2 text-[13px] text-ink-950 outline-none focus:border-accent"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={busy !== null || !username.trim() || !password}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-solid px-3 py-2 text-[13px] font-medium text-on-solid hover:bg-solid-hover disabled:opacity-60"
+                  >
+                    {busy === "password" ? <Loader2 size={14} className="animate-spin" /> : <KeyRound size={14} />}
+                    {t("登录")}
+                  </button>
+                  <p className="text-[11px] leading-relaxed text-ink-500">{t("本地账号由站长创建，本站不开放自助注册。")}</p>
+                </form>
+              ) : boot.loginEnabled ? (
                 <>
                   {/* 只有邀请码注册时才显示补码输入；开放注册下这里是空噪声 */}
                   {boot.registrationMode === "invite" && (

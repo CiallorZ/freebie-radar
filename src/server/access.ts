@@ -1,6 +1,6 @@
 import { all, get, run, txImmediate } from "./db.ts";
 import { config, isPublicSite } from "./config.ts";
-import { generateInviteCode } from "./crypto.ts";
+import { generateInviteCode, randomToken } from "./crypto.ts";
 
 /* ------------------------------------------------------------------ *
  * 运营配置：登录/注册开关、入站公告
@@ -33,6 +33,10 @@ export type Onboarding = {
   showGuideCards: boolean;
   /** 版本号：站长点「重新弹出」时自增，前端据此决定弹不弹 */
   version: number;
+  /** 首次部署的聚光灯导览总开关 */
+  tourEnabled: boolean;
+  /** 导览版本号：独立于公告版本，站长点「重置导览」时自增 */
+  tourVersion: number;
 };
 
 const DEFAULT_ONBOARDING_CONTENT = [
@@ -127,6 +131,8 @@ export function getOnboarding(): Onboarding {
     content: DEFAULT_ONBOARDING_CONTENT,
     showGuideCards: true,
     version: 1,
+    tourEnabled: true,
+    tourVersion: 1,
   };
   if (!row) return base;
   try {
@@ -137,6 +143,8 @@ export function getOnboarding(): Onboarding {
       content: typeof raw.content === "string" ? raw.content.slice(0, 4000) : base.content,
       showGuideCards: typeof raw.showGuideCards === "boolean" ? raw.showGuideCards : base.showGuideCards,
       version: numOr(raw.version, base.version, 1, Number.MAX_SAFE_INTEGER),
+      tourEnabled: typeof raw.tourEnabled === "boolean" ? raw.tourEnabled : base.tourEnabled,
+      tourVersion: numOr(raw.tourVersion, base.tourVersion, 1, Number.MAX_SAFE_INTEGER),
     };
   } catch {
     return base;
@@ -144,7 +152,7 @@ export function getOnboarding(): Onboarding {
 }
 
 /** bumpVersion=true 时版本号自增，让所有访客下次进站重新看到弹窗 */
-export function saveOnboarding(patch: Partial<Onboarding> & { bumpVersion?: boolean }): Onboarding {
+export function saveOnboarding(patch: Partial<Onboarding> & { bumpVersion?: boolean; bumpTourVersion?: boolean }): Onboarding {
   const cur = getOnboarding();
   const next: Onboarding = {
     enabled: typeof patch.enabled === "boolean" ? patch.enabled : cur.enabled,
@@ -152,6 +160,9 @@ export function saveOnboarding(patch: Partial<Onboarding> & { bumpVersion?: bool
     content: typeof patch.content === "string" ? patch.content.slice(0, 4000) : cur.content,
     showGuideCards: typeof patch.showGuideCards === "boolean" ? patch.showGuideCards : cur.showGuideCards,
     version: patch.bumpVersion ? cur.version + 1 : cur.version,
+    tourEnabled: typeof patch.tourEnabled === "boolean" ? patch.tourEnabled : cur.tourEnabled,
+    // 公告「重新提示」时导览也一起递增：两个引导是同一段入站体验，不能只重弹公告
+    tourVersion: patch.bumpVersion || patch.bumpTourVersion ? cur.tourVersion + 1 : cur.tourVersion,
   };
   run(
     "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -296,7 +307,8 @@ export function findUserByLinuxdoId(linuxdoId: number) {
 
 export type AdminUserRow = {
   id: number;
-  linuxdo_id: number;
+  /** 本地账号（账号密码登录）没有 OAuth id，这里是 NULL */
+  linuxdo_id: number | null;
   username: string;
   name: string | null;
   avatar_url: string | null;
@@ -335,4 +347,62 @@ export function setUserDisabled(id: number, disabled: boolean): boolean {
 
 export function countUsers(): number {
   return get<{ n: number }>("SELECT COUNT(*) AS n FROM users")?.n ?? 0;
+}
+
+/* ------------------------------------------------------------------ *
+ * 本地账号（账号密码登录）
+ *   能密码登录的行用 password_hash IS NOT NULL 认，不再看 linuxdo_id：OAuth 账号后补密码后
+ *   也应该能走密码登录（否则 UI 让他设了密码却永远登不进来）。同一用户名在「能密码登录的
+ *   账号」之间唯一（部分唯一索引 WHERE password_hash IS NOT NULL），先设密码者占用。
+ * ------------------------------------------------------------------ */
+
+export type LocalUserRow = { id: number; username: string; password_hash: string | null; disabled: number };
+
+export function findLocalUser(username: string): LocalUserRow | undefined {
+  return get<LocalUserRow>(
+    "SELECT id, username, password_hash, disabled FROM users WHERE password_hash IS NOT NULL AND LOWER(username) = LOWER(?)",
+    username,
+  );
+}
+
+export function usernameTaken(username: string): boolean {
+  return Boolean(get<{ id: number }>("SELECT id FROM users WHERE LOWER(username) = LOWER(?)", username));
+}
+
+/** 管理员创建本地账号（没有 OAuth id，也没有邀请码核销：账号本身就是管理者发的） */
+export function createLocalUser(username: string, passwordHash: string): LocalUserRow {
+  const now = new Date().toISOString();
+  const res = run(
+    `INSERT INTO users (linuxdo_id, username, name, avatar_url, trust_level, disabled, rss_token, invited_by_id, created_at, last_login_at, password_hash, password_updated_at)
+     VALUES (NULL, ?, NULL, NULL, 0, 0, ?, NULL, ?, ?, ?, ?)`,
+    username,
+    randomToken(24),
+    now,
+    now,
+    passwordHash,
+    now,
+  );
+  return { id: Number(res.lastInsertRowid), username, password_hash: passwordHash, disabled: 0 };
+}
+
+/** 能密码登录的账号之间用户名唯一（idx_users_password_username），冲突统一成这句 409 文案 */
+export const PASSWORD_USERNAME_CONFLICT = "该用户名已被其他账号用于密码登录，请换一个用户名或联系管理员";
+
+/**
+ * SQLite 对表达式索引报的是索引名（`UNIQUE constraint failed: index 'idx_users_password_username'`），
+ * 老版本可能只报列名，两种写法都认，避免升级 SQLite 后漏判成 500。
+ */
+export function isPasswordUsernameConflict(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err ?? "");
+  return message.includes("idx_users_password_username") || (message.includes("UNIQUE constraint failed: users") && message.includes("username"));
+}
+
+export function setUserPassword(id: number, passwordHash: string): boolean {
+  const res = run("UPDATE users SET password_hash = ?, password_updated_at = ? WHERE id = ?", passwordHash, new Date().toISOString(), id);
+  return Number(res.changes) > 0;
+}
+
+/** 会话里要展示「设置密码 / 修改密码」，所以把是否存在密码一并查出来 */
+export function userHasPassword(id: number): boolean {
+  return Boolean(get<{ has_password: number }>("SELECT password_hash IS NOT NULL AS has_password FROM users WHERE id = ?", id)?.has_password);
 }

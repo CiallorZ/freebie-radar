@@ -23,6 +23,7 @@ import { EN_AI } from "./i18n/en/ai.ts";
 import { EN_USERPUSH } from "./i18n/en/userpush.ts";
 import { EN_EXTERNAL } from "./i18n/en/external.ts";
 import { EN_CHANNELS } from "./i18n/en/channels.ts";
+import { EN_TOUR } from "./i18n/en/tour.ts";
 import { EN_ADMIN } from "./i18n/en/admin.ts";
 import { EN_MISC } from "./i18n/en/misc.ts";
 
@@ -48,6 +49,7 @@ const EN: Record<string, string> = {
   ...EN_USERPUSH,
   ...EN_EXTERNAL,
   ...EN_CHANNELS,
+  ...EN_TOUR,
 };
 
 function isLang(value: unknown): value is Lang {

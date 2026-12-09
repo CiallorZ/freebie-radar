@@ -33,6 +33,49 @@ export const EN_MISC: Record<string, string> = {
   "本地测试账号（仅非生产环境可见）": "Local test accounts (non-production only)",
   "账号": "Account",
   "用来验证「A 关掉的条目不会影响 B」，以及两个账号各自推送到自己的 Bot。": "Used to verify that items A dismisses do not affect B, and that each account pushes to its own bot.",
+  // 账号密码登录（AuthModal / LoginWall / AccountPanel）
+  "OAuth 登录": "OAuth",
+  "账号密码": "Username & password",
+  "登录方式": "Sign-in method",
+  "用户名": "Username",
+  "本地账号由站长创建，本站不开放自助注册。": "Local accounts are created by the site owner; self sign-up is closed.",
+  "本地账号": "Local account",
+  "账号与密码": "Account & password",
+  "已设置密码：之后可以用「账号 / 密码」登录，不依赖第三方授权。修改需要先验证当前密码。":
+    "A password is set: you can sign in with username and password instead of a third-party provider. Changing it requires the current password.",
+  "还没有设置密码。设置后你会多一种登录方式；OAuth 账号第一次设置不需要旧密码。":
+    "No password yet. Setting one adds another way to sign in; OAuth accounts do not need the old password the first time.",
+  "当前密码": "Current password",
+  "新密码": "New password",
+  "确认新密码": "Confirm new password",
+  "至少 8 位": "At least 8 characters",
+  "修改密码": "Change password",
+  "设置密码": "Set password",
+  "两次输入的新密码不一致": "The two new passwords do not match",
+  "保存失败": "Could not save",
+  "密码已保存": "Password saved",
+  "站点开启了邀请码注册，请填写邀请码完成注册": "This site requires an invite code — enter one to finish signing up",
+
+  // LoginWall（登录墙首屏）
+  "需要登录": "Sign-in required",
+  "站长？": "Site owner?",
+  "管理员登录": "Admin sign-in",
+  "本站不开放匿名浏览：登录后才能查看福利列表、频道、统计与 RSS 订阅。":
+    "Anonymous browsing is disabled: sign in to view the feed, channels, stats and RSS.",
+  "站点当前已关闭登录入口，请联系站长。": "Sign-in is currently disabled — please contact the site owner.",
+  "服务端还没有配置登录凭据，请联系站长。": "No sign-in provider is configured on the server — please contact the site owner.",
+  "站点不开放自助注册：新账号需要邀请码或由站长创建。":
+    "Self sign-up is closed: new accounts need an invite code or are created by the site owner.",
+  // 本地账号（管理区「已注册用户」）
+  "重置密码": "Reset password",
+  "新密码（留空则生成一次性密码）": "New password (leave empty to generate a one-time one)",
+  "已重置，旧密码立即失效": "Reset — the old password no longer works",
+  "确认重置": "Confirm reset",
+  "本地账号用户名": "Local account username",
+  "初始密码": "Initial password",
+  "创建失败": "Could not create",
+  "已创建本地账号 {name}": "Created local account {name}",
+  "创建本地账号": "Create local account",
 
   // RssModal
   "RSS 订阅": "RSS feeds",

@@ -91,6 +91,8 @@ docker compose --profile cf up -d --build
 | `DAILY_CRON` / `DAILY_TOP_N` | `30 8 * * *` / `12` | 每日精选生成时间与条数 |
 | `SITE_MODE` | `auto` | 一键切换部署形态，见下 |
 | `GUEST_HIDDEN_CATEGORIES` | `pan,course` | 公开站对未登录访客隐藏的分类；自部署模式自动失效 |
+| `LOGIN_REQUIRED` | `0` | 公开站登录墙：`1` 时未登录访客只看得到登录页，数据接口一律 401；只在 `SITE_MODE=public` 且配好任一登录方式时生效，`selfhost` 自动忽略 |
+| `SITE_FEED_TOKEN` | 首次启动自动生成 | 登录墙开启时 `/rss.xml` 需要的站点级 token；留空则生成后写入 `settings` 表，管理区可重置 |
 | `EPIC_CLAIMER_URL` | 留空 | 单独部署的 Epic 领取器地址，配上才显示入口卡片 |
 
 ### 公开站 vs 自部署：只改一个变量
@@ -111,6 +113,42 @@ docker compose --profile cf up -d --build
 公开站若想连网盘/网课分类也公开（自行承担版权合规责任），设 `GUEST_HIDDEN_CATEGORIES=`（空值）即可。
 
 这条限制覆盖**所有未登录可取的公开通道**：网页列表与统计、`/api/export`、`/rss.xml`（`/api/rss`）、`/api/digests/:date`、`/api/items/:id`、`/api/items/:id/related`、`/api/hot`。隐藏分类的条目在详情里直接 404、在「其它来源报道」里返回空列表（避免按 id 枚举把内容整份拉走），其它分类的详情照旧返回正文；热点报告把隐藏分类在查询层剔除，并且缓存键带上这组分类，不会把游客的过滤结果发给登录用户。日报/周报的正文与热词在**生成期**就按这个口径生成，不靠响应时过滤。登录用户的个人 token 源按账号口径，不受这条限制——见 [公开站：登录与个人隔离](accounts.md) 第 6 节。
+
+
+### 登录墙：不开放注册，也要登录才可见
+
+`LOGIN_REQUIRED=1` 让公开站变成「必须先登录」：未登录访客首屏只有登录页，读接口一律 `401 {"error":"login_required"}`。它**不是第三种站点形态**，只是叠在 `SITE_MODE=public` 上的一个开关；`selfhost` 下设置会被忽略，启动日志会写明原因（`LOGIN_REQUIRED=1 未生效：SITE_MODE=selfhost ...`）。
+
+拦截范围（deny by default，只有下面这些放行）：
+
+| 放行 | 原因 |
+|---|---|
+| `/api/auth/*`、`/api/auth/check`、OAuth 回调、`/api/auth/dev-login` | 不放行就没人能登录 |
+| `/api/site/bootstrap` | 前端第一屏要判断「是否登录墙、当前是谁」 |
+| `/api/ingest` | 自带 `INGEST_TOKEN`，是采集器回传而不是读接口 |
+| `/health`、静态资源 | 不在 `/api/*`、`/rss` 前缀里 |
+| 管理员（`ADMIN_TOKEN`） | 那是另一套凭据，不是成员权限。登录页底部的「站长？/ 管理员登录」进 `#admin`，两侧都按 isAdmin 放行 |
+
+其余出口——`/api/items`、`/api/items/:id`、`/api/items/:id/related`、`/api/stats`、`/api/hot`、`/api/digests`、`/api/digests/:date`、`/api/taxonomy`、`/api/export`、`/api/sources`、`/rss.xml`、`/api/rss`——未登录一律 401。守卫只有一处实现（`src/server/login-wall.ts` 的 `loginWallReject`），新增读接口不用手写一遍，默认就被挡住。
+
+**最小部署步骤**：
+
+```env
+SITE_MODE=public
+LOGIN_REQUIRED=1
+LINUXDO_CLIENT_ID=...          # 或 GITHUB_CLIENT_ID/SECRET；两个都不配，登录墙不会生效
+LINUXDO_CLIENT_SECRET=...
+ADMIN_TOKEN=<够长的随机串>      # 否则管理区锁死，连自己都改不了设置
+# SITE_FEED_TOKEN 留空即可：首次启动自动生成并写进 settings 表
+```
+
+1. 配好一种登录方式（OAuth）并设 `LOGIN_REQUIRED=1`，重启。
+2. 访问首页应当只看到登录页；直接 `curl /api/items` 应当得到 401。
+3. 进「管理区 → 站点设置 → 登录墙」复制站点级 Feed 链接（`/rss.xml?token=...`）分发；泄漏时点「重置」，旧链接立即失效。
+4. 若把 `SITE_FEED_TOKEN` 写死在环境变量里，面板只能读取不能重置（接口返回 409），换 token 要改部署配置并重启。
+5. 站长自己想进后台：登录页底部「站长？ / 管理员登录」→ `#admin` → 填 `ADMIN_TOKEN`。这条路径只认管理凭据，不会给游客任何成员权限。
+
+登录墙开启时 `/rss.xml` 与 `/api/rss` 的行为：无 `token` 的未登录请求 401，错 token 401，对 token 200；**已登录成员不需要 token**（站内 RSS 弹窗发的就是无 token 链接）。关闭 `LOGIN_REQUIRED` 时 `/rss.xml` 完全回到改动前：任何人不带 token 都能读。
 
 ### 镜像标签
 

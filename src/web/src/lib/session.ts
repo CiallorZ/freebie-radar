@@ -3,13 +3,16 @@ import { t } from "./i18n.ts";
 
 export type SessionUser = {
   id: number;
-  linuxdoId: number;
+  /** 本地账号（账号密码登录）为 null；负数 = GitHub */
+  linuxdoId: number | null;
   username: string;
   name: string | null;
   avatarUrl: string | null;
   trustLevel: number;
   rssToken: string;
   disabled: boolean;
+  /** 是否已设置密码（OAuth 账号可以后补） */
+  hasPassword?: boolean;
 };
 
 export type Onboarding = {
@@ -18,6 +21,10 @@ export type Onboarding = {
   content: string;
   showGuideCards: boolean;
   version: number;
+  /** 聚光灯导览总开关 */
+  tourEnabled?: boolean;
+  /** 导览版本号（独立于公告版本） */
+  tourVersion?: number;
 };
 
 export type Bootstrap = {
@@ -28,6 +35,8 @@ export type Bootstrap = {
   minTrustLevel: number;
   oauthConfigured: boolean;
   githubConfigured: boolean;
+  /** 本地账号（账号密码）登录可用 */
+  passwordLogin?: boolean;
   devMockEnabled: boolean;
   adminConfigured: boolean;
   adminLocked: boolean;
@@ -35,6 +44,9 @@ export type Bootstrap = {
   user: SessionUser | null;
   /** 公开站对未登录访客隐藏的分类（面板据此说明「这个频道对游客是空的」） */
   guestHiddenCategories?: string[];
+  /** 登录墙：true 时未登录访客只能看到登录页 */
+  loginRequired?: boolean;
+  loginMethodsConfigured?: boolean;
   onboarding: Onboarding;
   features: { rss: boolean; userPush: boolean };
 };
