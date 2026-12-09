@@ -356,7 +356,11 @@ export type RetentionSettings = {
   ignoredDays: number;
   pushLogDays: number;
   digestDays: number;
-  runDays: number;
+  /** 采集运行记录保留天数 */
+  runsDays: number;
+  /** 失败的采集运行记录保留天数（排障用，多留一阵） */
+  failedRunsDays: number;
+  /** 外部检索缓存（external_cache）保留天数：它只是 6 小时 TTL 的加速层，删了最多重拉一次 */
   cacheDays: number;
   auto: boolean;
 };

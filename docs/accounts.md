@@ -77,15 +77,15 @@ SESSION_SECRET=
 - **已有密码必须验证旧密码**；OAuth 账号第一次设置密码不需要（当前会话本身就证明身份）。
 - 管理员重置会直接覆盖哈希：旧密码立即失效，但已登录的会话不会被踢（登录态与密码是两件事）。
 
-### v41 迁移（老库升级）
+### v42 迁移（老库升级；上游 v41，我方顺延）
 
-`linuxdo_id` 原来是 `INTEGER NOT NULL UNIQUE`，挡住本地账号；SQLite 又不能去掉 `NOT NULL` 或追加 `UNIQUE`，所以 v41 走**重建表**：
+`linuxdo_id` 原来是 `INTEGER NOT NULL UNIQUE`，挡住本地账号；SQLite 又不能去掉 `NOT NULL` 或追加 `UNIQUE`，所以 v42 走**重建表**：
 
 ```
-新建 users_v41（linuxdo_id 可空 + password_hash + password_updated_at）
+新建 users_v42（linuxdo_id 可空 + password_hash + password_updated_at）
   → 复制全部行（保留 id）
   → DROP TABLE users
-  → ALTER TABLE users_v41 RENAME TO users
+  → ALTER TABLE users_v42 RENAME TO users
   → CREATE UNIQUE INDEX idx_users_local_username    ON users(LOWER(username)) WHERE linuxdo_id IS NULL
   → CREATE UNIQUE INDEX idx_users_password_username ON users(LOWER(username)) WHERE password_hash IS NOT NULL
   → PRAGMA foreign_key_check 确认无悬空引用

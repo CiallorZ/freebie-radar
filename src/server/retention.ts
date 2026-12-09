@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { all, get, run } from "./db.ts";
 
 /**
@@ -9,6 +10,8 @@ import { all, get, run } from "./db.ts";
  *  - AI 判定是福利的多留一段时间
  *  - 手动关闭（ignored）的尽快清掉
  *  - 推送日志、日报只留最近一段
+ *  - 采集运行记录只留最近一段，失败的多留一阵方便排障
+ *  - 已过期的条目每天翻一次状态（active -> expired），别让过期福利一直混在最新列表里
  */
 export type RetentionSettings = {
   /** 普通条目保留天数：超过且非福利、非收藏的删掉 */
@@ -21,8 +24,10 @@ export type RetentionSettings = {
   pushLogDays: number;
   /** 每日精选保留天数 */
   digestDays: number;
-  /** 采集运行记录（runs 表）保留天数：50+ 源 × 90s~1h 间隔，一天几千行 */
-  runDays: number;
+  /** 采集运行记录保留天数 */
+  runsDays: number;
+  /** 失败的采集运行记录保留天数（排障用，多留一阵） */
+  failedRunsDays: number;
   /** 外部检索缓存（external_cache）保留天数：它只是 6 小时 TTL 的加速层，删了最多重拉一次 */
   cacheDays: number;
   /** 是否每天自动清理 */
@@ -35,8 +40,9 @@ export const DEFAULT_RETENTION: RetentionSettings = {
   ignoredDays: 14,
   pushLogDays: 30,
   digestDays: 90,
-  /** 运行记录留 30 天：够回溯「哪个源什么时候出错」，又不至于一年攒百万行 */
-  runDays: 30,
+  /** 运行记录留 30 天：够回溯「哪个源什么时候出错」，又不至于一年攒百万行；失败的留 90 天方便排障 */
+  runsDays: 30,
+  failedRunsDays: 90,
   /** 外部检索缓存留 7 天：远大于 6 小时 TTL，纯为了不让这张表无限长 */
   cacheDays: 7,
   auto: true,
@@ -61,7 +67,8 @@ export function getRetention(): RetentionSettings {
       ignoredDays: numOr(raw.ignoredDays, DEFAULT_RETENTION.ignoredDays, 1, 3650),
       pushLogDays: numOr(raw.pushLogDays, DEFAULT_RETENTION.pushLogDays, 1, 3650),
       digestDays: numOr(raw.digestDays, DEFAULT_RETENTION.digestDays, 1, 3650),
-      runDays: numOr(raw.runDays, DEFAULT_RETENTION.runDays, 1, 3650),
+      runsDays: numOr(raw.runsDays, DEFAULT_RETENTION.runsDays, 1, 3650),
+      failedRunsDays: numOr(raw.failedRunsDays, DEFAULT_RETENTION.failedRunsDays, 1, 3650),
       cacheDays: numOr(raw.cacheDays, DEFAULT_RETENTION.cacheDays, 1, 3650),
       auto: raw.auto !== false,
     };
@@ -78,7 +85,8 @@ export function saveRetention(patch: Partial<RetentionSettings>): RetentionSetti
     ignoredDays: numOr(patch.ignoredDays ?? cur.ignoredDays, cur.ignoredDays, 1, 3650),
     pushLogDays: numOr(patch.pushLogDays ?? cur.pushLogDays, cur.pushLogDays, 1, 3650),
     digestDays: numOr(patch.digestDays ?? cur.digestDays, cur.digestDays, 1, 3650),
-    runDays: numOr(patch.runDays ?? cur.runDays, cur.runDays, 1, 3650),
+    runsDays: numOr(patch.runsDays ?? cur.runsDays, cur.runsDays, 1, 3650),
+    failedRunsDays: numOr(patch.failedRunsDays ?? cur.failedRunsDays, cur.failedRunsDays, 1, 3650),
     cacheDays: numOr(patch.cacheDays ?? cur.cacheDays, cur.cacheDays, 1, 3650),
     auto: typeof patch.auto === "boolean" ? patch.auto : cur.auto,
   };
@@ -93,6 +101,8 @@ export function saveRetention(patch: Partial<RetentionSettings>): RetentionSetti
 
 export type CleanupReport = {
   deleted: Record<string, number>;
+  /** 本次把已过期 active 条目标记为 expired 的数量 */
+  expiredMarked: number;
   remaining: number;
   at: string;
 };
@@ -158,10 +168,15 @@ function buildCleanupPlans(cfg: RetentionSettings, iso: (days: number) => string
       params: [iso(cfg.digestDays)],
     },
     {
-      // runs：每次采集都写一行（50+ 源 × 90s~1h），一天几千行、一年百万行，不清理只会拖慢采集记录页
       label: "采集运行记录",
-      sql: "DELETE FROM runs WHERE started_at < ?",
-      params: [iso(cfg.runDays)],
+      sql: "DELETE FROM runs WHERE status != 'failed' AND started_at < ?",
+      params: [iso(cfg.runsDays)],
+      slice: true,
+    },
+    {
+      label: "失败的采集运行记录",
+      sql: "DELETE FROM runs WHERE status = 'failed' AND started_at < ?",
+      params: [iso(cfg.failedRunsDays)],
       slice: true,
     },
     {
@@ -201,6 +216,25 @@ export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport
   const now = Date.now();
   const iso = (days: number) => new Date(now - days * 86_400_000).toISOString();
   const deleted: Record<string, number> = {};
+  // U3：已过期的条目每天翻一次状态（active -> expired），否则过期福利会一直
+  // 混在“最新”列表里，等 60 天保留清理才消失；列表的 unexpired 过滤只是兜底。
+  const nowIso = new Date(now).toISOString();
+  let expiredMarked = 0;
+  if (dryRun) {
+    expiredMarked =
+      get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM items WHERE expires_at IS NOT NULL AND expires_at <= ? AND status = 'active'",
+        nowIso,
+      )?.n ?? 0;
+  } else {
+    expiredMarked = Number(
+      run(
+        "UPDATE items SET status = 'expired' WHERE expires_at IS NOT NULL AND expires_at <= ? AND status = 'active'",
+        nowIso,
+      ).changes,
+    );
+  }
+
   const plans = buildCleanupPlans(cfg, iso);
 
   for (const p of plans) {
@@ -221,17 +255,23 @@ export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport
   }
 
   const remaining = get<{ n: number }>("SELECT COUNT(*) AS n FROM items")?.n ?? 0;
-  return { deleted, remaining, at: new Date().toISOString() };
+  return { deleted, expiredMarked, remaining, at: new Date().toISOString() };
 }
 
-/** 数据库体积（MB），用于判断清理是否必要。 */
+/**
+ * 数据库体积（MB）：主库 + WAL + SHM 三者合计——只量主库会漏掉 WAL 里还没落盘的
+ * 几 MB，清理判断会低估。文件不存在或读不到时返回 0，不抛错。
+ */
 export function dbSizeMb(path: string): number {
-  try {
-    // 这里不在运行时读文件，交给调用方；保留占位避免引入 fs 依赖
-    return 0;
-  } catch {
-    return 0;
+  let bytes = 0;
+  for (const suffix of ["", "-wal", "-shm"]) {
+    try {
+      bytes += statSync(path + suffix).size;
+    } catch {
+      // 该文件不存在（如 WAL 还没建出来）就跳过，不影响其它文件的统计
+    }
   }
+  return bytes / (1024 * 1024);
 }
 
 export function itemCounts(): { total: number; active: number; ignored: number; starred: number } {
