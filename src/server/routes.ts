@@ -869,7 +869,7 @@ function takeExternalQuota(key: string, limit: number, windowMs = 60_000): numbe
   return 0;
 }
 
-/** E15：/api/stats 短缓存。key 含查询串 + 访客身份（登录用户的 starred/unread 与屏蔽数因人而异）；无筛选 30 秒，有筛选 10 秒。 */
+/** E15：/api/stats 短缓存。key 含查询串 + 访客身份（登录用户的 starred/unread 与屏蔽数因人而异）；无筛选 30 秒，有筛选 10 秒；key 含 dbRevision，写库后即失效。 */
 const statsCache = new Map<string, { at: number; ttl: number; body: unknown }>();
 export function resetStatsCacheForTests(): void {
   statsCache.clear();
@@ -1612,7 +1612,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.get("/api/stats", (c) => {
     const q = c.req.query();
     const viewer = identityOf(c);
-    const statsKey = JSON.stringify({ q, user: viewer.user?.id ?? null, mode: viewer.siteMode });
+    const statsKey = JSON.stringify({ q, user: viewer.user?.id ?? null, mode: viewer.siteMode, rev: dbRevision() });
     const statsHit = statsCache.get(statsKey);
     if (statsHit && Date.now() - statsHit.at < statsHit.ttl) return c.json(statsHit.body);
     const queryScope: QueryScope = { userId: viewer.user?.id ?? null, publicMode: viewer.siteMode === "public" };
