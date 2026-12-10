@@ -277,14 +277,16 @@ export function feedbackStats(limit = 6): {
 } {
   const n = Math.min(Math.max(Math.round(limit), 1), 15);
   try {
-    const pos = get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE starred = 1")?.n ?? 0;
-    const neg = get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE status = 'ignored'")?.n ?? 0;
+    // 排除软删（retention 软删的「用户关闭」条目仍在库里，但它们已经从可见面消失，
+    // 再当负样本喂给 AI 会把它自己判噪的结论喂回去——审查 R3-P1-1 的配套口径）
+    const pos = get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE starred = 1 AND deleted_at IS NULL")?.n ?? 0;
+    const neg = get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE status = 'ignored' AND deleted_at IS NULL")?.n ?? 0;
     const positiveSamples = all<{ title: string }>(
-      "SELECT title FROM items WHERE starred = 1 ORDER BY last_seen_at DESC LIMIT ?",
+      "SELECT title FROM items WHERE starred = 1 AND deleted_at IS NULL ORDER BY last_seen_at DESC LIMIT ?",
       n,
     ).map((r) => r.title.slice(0, 80));
     const negativeSamples = all<{ title: string }>(
-      "SELECT title FROM items WHERE status = 'ignored' ORDER BY last_seen_at DESC LIMIT ?",
+      "SELECT title FROM items WHERE status = 'ignored' AND deleted_at IS NULL ORDER BY last_seen_at DESC LIMIT ?",
       n,
     ).map((r) => r.title.slice(0, 80));
     return { positive: pos, negative: neg, positiveSamples, negativeSamples };

@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { closeDb, migrate } from "../src/server/db.ts";
+
+// 这个文件只用纯函数，不需要真库；但 db.ts 在 import 时按 DATABASE_PATH 建连接，
+// 不隔离会去迁移开发者的 ./data/radar.db。必须在 import 之前设好。
+process.env.DATABASE_PATH = ":memory:";
+
+const { closeDb, migrate } = await import("../src/server/db.ts");
 import {
   combineScore,
   freshnessScore,

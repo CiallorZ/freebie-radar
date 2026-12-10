@@ -26,6 +26,7 @@ import { reconcileFixedSourceCategories } from "./source-settings.ts";
 import { refreshTitleAliasMap } from "./enrich/alias.ts";
 import { getSiteFeedToken, loginRequiredIgnoredReason, loginWallActive, siteFeedTokenSource } from "./login-wall.ts";
 import { redactLogLine } from "./log-redact.ts";
+import { setCurrentRequest, slowLogConfig, startEventLoopMonitor } from "./slowlog.ts";
 
 migrate();
 ensureSources();
@@ -78,8 +79,27 @@ app.get("/health", async (c) => {
   });
 });
 
-registerApi(app);
+/**
+ * 排障开关（默认全关，见 slowlog.ts）：
+ *   SLOW_QUERY_MS=200      打印超过 200ms 的语句（prepare / exec 分开记）
+ *   EVENT_LOOP_LAG_MS=1000 定时器迟到 ≥1s 时打印「主线程被占用多少毫秒 + 当时在处理哪个请求」
+ * 两个都关时这里只剩两个数字比较，行为与没有这段代码一致。
+ */
+const slowLog = slowLogConfig();
+if (slowLog.lagThresholdMs > 0) {
+  app.use("/api/*", async (c, next) => {
+    setCurrentRequest(c.req.path);
+    try {
+      await next();
+    } finally {
+      setCurrentRequest(null);
+    }
+  });
+  startEventLoopMonitor();
+  console.warn(`[slowlog] 已开启：慢 SQL ≥${slowLog.slowQueryMs}ms、事件循环阻塞 ≥${slowLog.lagThresholdMs}ms 会打到 stderr`);
+}
 
+registerApi(app);
 // Hono 的 serveStatic 的 root/path 都相对 process.cwd()，传绝对路径会拼出错误路径；
 // 另外带 hash 的 assets 应该长缓存，index.html 必须 no-store，否则发版后用户会拿到旧 HTML 白屏。
 const webDistAbs = fileURLToPath(new URL("../../dist/web", import.meta.url));
@@ -120,9 +140,7 @@ if (existsSync(webDistAbs)) {
 if (config.enableScheduler) {
   // 采集：每个源按自己的 interval_sec 轮询（linux.do 90 秒，RSS 15 分钟，GitHub 6 小时）
   startIntervalScheduler();
-  // 聚类缓存预热：公开列表要命中 40+ 个 (kind,category) 组合，冷启动单次要 4-5 秒。
-  // 延迟 5 秒等采集启动完，再在后台分批建索引，让第一个用户请求就命中缓存。
-  setTimeout(() => { void warmClusterCache(); }, 2_000);
+  // 聚类缓存预热挪到 listen 之前（见文件末尾），这里不再挂后台定时器。
   // 推送：攒批队列按 batchIntervalMin 定时合并发送（静默时段自动跳过）
   startPushScheduler();
   // 云端提示词：配了 PROMPT_URL / PROMPT_EXTRA_URL 才启动
@@ -166,6 +184,18 @@ if (config.enableScheduler) {
     /* ignore */
   }
   setInterval(tickCleanup, 12 * 3600_000);
+}
+
+// 聚类缓存预热：**必须在 listen 之前跑完**。
+// 公开列表要命中 100+ 个 (kind,category) 组合，每个组合要跑一遍 TitleDeduper；
+// 留在后台（以前是 setTimeout 2s）的结果是「第一个用户请求自己触发全量构建」——
+// 生产实测第一击 1.13s、第二击 7.8ms，而且启动日志里看不出预热跑没跑。
+// 启动慢这几百毫秒远好过第一击慢 1.1 秒：容器 healthcheck 有宽限期，等得起。
+try {
+  await warmClusterCache();
+} catch (err) {
+  // 预热失败不影响服务：请求路径会按需构建（只是慢一点）
+  console.warn(`[warm] 聚类缓存预热失败，首个请求会自行构建：${err instanceof Error ? err.message : String(err)}`);
 }
 
 const server = serve({ fetch: app.fetch, port: config.port, hostname: config.host }, (info) => {

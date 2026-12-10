@@ -94,7 +94,9 @@ docker compose --profile cf up -d --build
 | `LOGIN_REQUIRED` | `0` | 公开站登录墙：`1` 时未登录访客只看得到登录页，数据接口一律 401；只在 `SITE_MODE=public` 且配好任一登录方式时生效，`selfhost` 自动忽略 |
 | `SITE_FEED_TOKEN` | 首次启动自动生成 | 登录墙开启时 `/rss.xml` 需要的站点级 token；留空则生成后写入 `settings` 表，管理区可重置 |
 | `EPIC_CLAIMER_URL` | 留空 | 单独部署的 Epic 领取器地址，配上才显示入口卡片 |
-
+| `SLOW_QUERY_MS` | `0`（关） | 排障开关：打印耗时超过该阈值的 SQL（prepare 与执行分开记）。定位「某条查询变慢」用 |
+| `EVENT_LOOP_LAG_MS` | `0`（关） | 排障开关：主线程被同步代码占住超过该阈值时打印「阻塞多少毫秒 + 当时在处理哪个请求」。定位「不是 SQL 慢而是同步 JS 把事件循环堵住」用，见 [perf.md](perf.md) |
+| `DB_BUSY_TIMEOUT_MS` | `2000` | 常态下等 SQLite 写锁的上限（毫秒）。`node:sqlite` 是同步的，等待期间整个进程不响应任何请求，所以默认压到 2 秒：撞上别的进程的长事务时快速失败并让调用方重试。采集/CLI 这类批处理进程可以单独调大。见 [perf.md](perf.md) 第 6 节 |
 ### 公开站 vs 自部署：只改一个变量
 
 `SITE_MODE` 决定整个站点的形态，其余配置会自动跟随：
@@ -235,3 +237,4 @@ docker compose up -d --build
 
 - **单人自建 vs 公开站（`SITE_MODE`）**：默认 `auto`（配齐 LINUX DO / GitHub OAuth 凭据即按公开站运行，否则按单人自建）。公开站账号隔离、邀请码与个人 Bot/RSS 详见 [公开站：登录与个人隔离](accounts.md)。
 - **外部工具（`EPIC_CLAIMER_URL`）**：若单独部署了 Epic 喜加一领取器，在 `.env` 配置 `EPIC_CLAIMER_URL=https://你的领取器地址` 后，会在「数据源运维 → 外部工具」显示快捷入口卡片；未配置时不渲染。
+

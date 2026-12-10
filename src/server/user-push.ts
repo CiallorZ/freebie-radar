@@ -208,13 +208,18 @@ export function loadUserBlockRules(userId: number, includeGlobal: boolean): Bloc
   const own = all<BlockRule>(
     "SELECT id, pattern, mode, scope, enabled, created_at FROM user_block_rules WHERE user_id = ? AND enabled = 1 ORDER BY id",
     userId,
-  ).filter((r) => r.mode !== "regex");
+  )
+    .filter((r) => r.mode !== "regex")
+    // 标记出处：个人规则**不能**走「全局关键词命中表」（那等于把个人偏好广播给所有人），
+    // blockRuleWhere 只对 origin='site' 的规则换成 id NOT IN (…)
+    .map((r) => ({ ...r, origin: "user" as const }));
   if (!includeGlobal) return own;
+  // 站点全局规则显式标 origin='site'：它们才可以直接用持久化的命中集合
   const global = all<BlockRule>(
     "SELECT id, pattern, mode, scope, enabled, created_at FROM block_rules WHERE enabled = 1 ORDER BY id",
   );
   // 全局规则的 id 可能与个人规则撞号，加偏移避免正则缓存/去重键串台
-  return [...global.map((r) => ({ ...r, id: r.id + 1_000_000 })), ...own];
+  return [...global.map((r) => ({ ...r, id: r.id + 1_000_000, origin: "site" as const })), ...own];
 }
 
 export function loadUserSubscriptions(userId: number): string[] {

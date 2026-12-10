@@ -192,9 +192,10 @@ export const EN_OPS: Record<string, string> = {
 
   /* ---------------- 保留与清理 ---------------- */
   "数据保留与自动清理": "Retention & auto-cleanup",
-  "修改天数后失焦即保存；收藏条目永久保留不删除。": "Saved on blur after you change a number; starred items are kept forever.",
+  "修改天数后失焦即保存；收藏条目永久保留不删除。手动关闭的条目到期后只做软删（可恢复），不会物理删除。": "Saved on blur after you change a number; starred items are kept forever. Dismissed items are only soft-deleted (recoverable) when they expire — nothing is removed permanently.",
   " · 收藏": " · starred",
   " · 已关闭": " · dismissed",
+  " · 已软删": " · soft-deleted",
   "非福利条目": "Non-freebie items",
   "天": "days",
   "AI 判福利": "AI-approved freebies",

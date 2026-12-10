@@ -45,7 +45,9 @@ export function installAuthFetch(): void {
     return orig(input, { ...init, headers }).then((response) => {
       if (response.status === 401 && headers.get("authorization") === `Bearer ${token}`) {
         // Personal-session expiry must not log the administrator out.
-        if (!url.pathname.startsWith("/api/me/")) {
+        // 个人状态写入口（登录用户的 /api/me/*、自建站的 /api/self/*）与站点级凭据无关，
+        // 它们的 401 只说明「个人身份不可用」，绝不能顺手清掉管理员的 ADMIN_TOKEN。
+        if (!url.pathname.startsWith("/api/me/") && !url.pathname.startsWith("/api/self/")) {
           clearToken();
           window.dispatchEvent(new Event(ADMIN_AUTH_EVENT));
         }

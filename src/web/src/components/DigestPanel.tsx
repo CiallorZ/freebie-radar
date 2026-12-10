@@ -12,6 +12,7 @@ export function DigestPanel({
   onRunDaily,
   onRunWeekly,
   canAdmin = true,
+  canLike = false,
   sourceName,
   onPatch,
   onOpen,
@@ -29,6 +30,8 @@ export function DigestPanel({
   onRunDaily: () => Promise<void>;
   onRunWeekly: () => Promise<void>;
   canAdmin?: boolean;
+  /** 与列表同口径：公开站登录用户、自建站显示点赞；公开站访客不显示 */
+  canLike?: boolean;
   sourceName: (id: string) => string;
   onPatch: (id: number, body: Record<string, unknown>) => void;
   onOpen: (item: Item) => void;
@@ -155,6 +158,7 @@ export function DigestPanel({
                 onOpen={onOpen}
                 onQuickBlock={onQuickBlock}
                 onCopyCode={onCopyCode}
+                canLike={canLike}
               />
             ))}
           </div>

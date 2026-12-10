@@ -720,7 +720,7 @@ export function OpsPanel({
   const errorCount = sources.filter((s) => s.enabled && (s.last_status === "failed" || s.last_status === "degraded")).length;
 
   const [retention, setRetention] = useState<RetentionSettings | null>(null);
-  const [retCounts, setRetCounts] = useState<{ total: number; active: number; ignored: number; starred: number } | null>(null);
+  const [retCounts, setRetCounts] = useState<{ total: number; active: number; ignored: number; starred: number; softDeleted: number } | null>(null);
   const [cleaning, setCleaning] = useState(false);
   const [cleanPreview, setCleanPreview] = useState<Record<string, number> | null>(null);
 
@@ -1609,7 +1609,7 @@ export function OpsPanel({
                 <Trash2 size={15} className="text-accent" /> {t("数据保留与自动清理")}
               </div>
               <p className="mt-0.5 text-[12px] text-ink-500">
-                {t("修改天数后失焦即保存；收藏条目永久保留不删除。")}
+                {t("修改天数后失焦即保存；收藏条目永久保留不删除。手动关闭的条目到期后只做软删（可恢复），不会物理删除。")}
               </p>
             </div>
             {retCounts && (
@@ -1617,6 +1617,11 @@ export function OpsPanel({
                 {t("在库")} <span className="font-mono font-medium text-ink-800">{retCounts.total}</span>{t(" · 收藏")}{" "}
                 <span className="font-mono font-medium text-code">{retCounts.starred}</span>{t(" · 已关闭")}{" "}
                 <span className="font-mono font-medium">{retCounts.ignored}</span>
+                {retCounts.softDeleted > 0 && (
+                  <>
+                    {t(" · 已软删")} <span className="font-mono font-medium">{retCounts.softDeleted}</span>
+                  </>
+                )}
               </span>
             )}
           </div>

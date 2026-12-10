@@ -32,7 +32,10 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 10s
+      # 启动期要跑完迁移 + 聚类缓存预热（预热在 listen 之前同步跑完，2 核 VPS 约 1.4s），
+      # 从 docker run 到第一次 200 生产实测 8–9s。原来 10s 只剩一口气：迁移慢一点或盘 IO 抖一下
+      # 就会被判 unhealthy，看门狗接着重启 —— 正是要修的那条故障链。只放宽启动期，运行期判据不变。
+      start_period: 30s
 
   # 可选：采集 linux.do 等带 Cloudflare 护盾的站点时可一起启动：
   # docker compose --profile cf up -d --build

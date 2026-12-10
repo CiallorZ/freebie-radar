@@ -27,9 +27,30 @@ const MAX_PATCH_ROUNDS = 3;
 
 export type BlockedCandidate = { id: number; source_id: string; title: string; summary: string | null };
 
-/** 当前启用的正则规则（关键词规则不由本模块负责）。 */
+/** 当前启用的正则规则（关键词规则走 loadGlobalKeywordRules）。 */
 export function loadRegexRules(rules: BlockRule[] = loadActiveBlockRules()): BlockRule[] {
   return rules.filter((r) => r.mode === "regex");
+}
+
+/**
+ * 参与持久化的关键词规则：**只收 `scope='all'` 的全局规则**。
+ *
+ * 落地到 `blocked_keyword_items` 之后，读路径不再为它们生成 `NOT LIKE`，而是
+ * `id NOT IN (SELECT item_id FROM blocked_keyword_items)`。
+ *
+ * 为什么排除另外两类：
+ *  - `scope=<source_id>`：表里没有来源维度，进去就变成「屏蔽所有来源」；
+ *  - `user_block_rules`：每个用户自己的规则，进共享表等于把个人偏好广播给所有访客。
+ * 这两类仍在 SQL 里逐条 `NOT LIKE`，条数很少，不构成瓶颈。
+ */
+export function loadGlobalKeywordRules(rules: BlockRule[] = loadActiveBlockRules()): BlockRule[] {
+  return rules.filter((r) => r.mode !== "regex" && (r.scope || "all") === "all");
+}
+
+/** 关键词规则的指纹：规则增删改时用来判断命中集合要不要重算。 */
+export function keywordRuleSignature(rules: BlockRule[] = loadGlobalKeywordRules()): string {
+  if (!rules.length) return "-";
+  return rules.map((r) => `${r.id}:${r.pattern}`).join("|");
 }
 
 /** 规则指纹：用于判断「规则变没变」，以及回填是否需要重跑。 */
@@ -56,11 +77,27 @@ function compiledRegexRules(rules: BlockRule[] = loadRegexRules()): { id: number
 }
 
 /**
- * 写入侧：给「刚刚入库的条目」算一次正则命中。单条成本 = O(正则规则数)，可忽略。
+ * 写入侧：给「刚刚入库的条目」算一次命中。单条成本 = O(规则数)，可忽略。
  * 读的是**当前启用规则**，所以重建窗口里新插入的条目也按新规则判定（不会被旧集合短路）。
+ *
+ * 两类命中都写：正则 → `blocked_items`，全局关键词（`scope='all'`）→ `blocked_keyword_items`。
+ * 返回的是正则命中数（历史口径，关键词数量单独用 keywordBlockedItemCount 看）。
  */
 export function syncBlockedForItems(rows: readonly BlockedCandidate[], rules?: BlockRule[]): number {
   return applyBlockedRows(rows, rules, true);
+}
+
+/** 这一条命中的第一条全局关键词规则 id（没有命中返回 null）。 */
+function matchGlobalKeywordRule(
+  row: BlockedCandidate,
+  matchers: { id: number; match: (text: string, sourceId: string) => boolean }[],
+): number | null {
+  if (!matchers.length) return null;
+  const text = row.title + " " + (row.summary ?? "");
+  for (const matcher of matchers) {
+    if (matcher.match(text, row.source_id)) return matcher.id;
+  }
+  return null;
 }
 
 /**
@@ -70,10 +107,24 @@ export function syncBlockedForItems(rows: readonly BlockedCandidate[], rules?: B
 function applyBlockedRows(rows: readonly BlockedCandidate[], rules: BlockRule[] | undefined, track: boolean): number {
   if (!rows.length) return 0;
   const matchers = compiledRegexRules(rules);
+  const keywordMatchers = (rules ?? loadActiveBlockRules())
+    .filter((r) => loadGlobalKeywordRules([r]).length > 0)
+    .map((rule) => ({ id: rule.id, match: compileRule(rule) }));
   const now = new Date().toISOString();
   let blocked = 0;
   for (const row of rows) {
     if (track && rebuildTouched) rebuildTouched.add(row.id);
+    const keywordRuleId = matchGlobalKeywordRule(row, keywordMatchers);
+    if (keywordRuleId === null) {
+      run("DELETE FROM blocked_keyword_items WHERE item_id = ?", row.id);
+    } else {
+      run(
+        "INSERT INTO blocked_keyword_items (item_id, rule_id, matched_at) VALUES (?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET rule_id = excluded.rule_id, matched_at = excluded.matched_at",
+        row.id,
+        String(keywordRuleId),
+        now,
+      );
+    }
     const ruleId = matchRegexRule(row, matchers);
     if (ruleId === null) {
       run("DELETE FROM blocked_items WHERE item_id = ?", row.id);
@@ -88,6 +139,11 @@ function applyBlockedRows(rows: readonly BlockedCandidate[], rules: BlockRule[] 
     );
   }
   return blocked;
+}
+
+/** 当前持久化下来的关键词屏蔽条目数（面板/排查用）。 */
+export function keywordBlockedItemCount(): number {
+  return get<{ n: number }>("SELECT COUNT(*) AS n FROM blocked_keyword_items")?.n ?? 0;
 }
 
 /** 当前持久化下来的屏蔽条目数（面板/排查用）。 */
@@ -119,6 +175,8 @@ function markSignature(signature: string, blocked: number, scanned: number): voi
 export type RebuildResult = {
   scanned: number;
   blocked: number;
+  /** 全局关键词命中条数（第二套集合，和正则的 blocked 是两笔账）。 */
+  keywordBlocked?: number;
   patched?: number;
   tookMs: number;
   skipped?: boolean;
@@ -214,12 +272,17 @@ async function runRebuildPass(): Promise<RebuildResult> {
   const started = Date.now();
   // 补算的第二把尺子：`items.last_seen_at >= startedIso` 覆盖「另一个进程在扫描期间改了这个条目」
   const startedIso = new Date(started).toISOString();
-  const rules = loadRegexRules();
-  const signature = regexRuleSignature(rules);
+  // 一次扫描同时算正则与全局关键词两套命中（两者的规则集是互补的，同一行可能两边都中）
+  const activeRules = loadActiveBlockRules();
+  const rules = loadRegexRules(activeRules);
+  const keywordRules = loadGlobalKeywordRules(activeRules);
+  const signature = `${regexRuleSignature(rules)}#${keywordRuleSignature(keywordRules)}`;
   rebuildCount += 1;
   const matchers = compiledRegexRules(rules);
+  const keywordMatchers = keywordRules.map((rule) => ({ id: rule.id, match: compileRule(rule) }));
   // 命中集合（id → 命中的第一条规则 id），全部在内存里攒好再一次性落库
   const matched: { id: number; ruleId: number }[] = [];
+  const keywordMatched: { id: number; ruleId: number }[] = [];
   let scanned = 0;
   // 标记「重建进行中」：这期间通过 syncBlockedForItems 写的命中会被下面的换表整表覆盖，结束后要补算
   const touched = (rebuildTouched = new Set<number>());
@@ -238,6 +301,8 @@ async function runRebuildPass(): Promise<RebuildResult> {
         scanned += 1;
         const ruleId = matchRegexRule(row, matchers);
         if (ruleId !== null) matched.push({ id: row.id, ruleId });
+        const keywordRuleId = matchGlobalKeywordRule(row, keywordMatchers);
+        if (keywordRuleId !== null) keywordMatched.push({ id: row.id, ruleId: keywordRuleId });
       }
       if (batch.length < BLOCK_SCAN_BATCH) break;
       afterId = batch[batch.length - 1]!.id;
@@ -251,9 +316,18 @@ async function runRebuildPass(): Promise<RebuildResult> {
     // 换表只做「整体替换」；指纹**不在这里写**（见下面补算之后）。
     tx(() => {
       run("DELETE FROM blocked_items");
+      run("DELETE FROM blocked_keyword_items");
       for (const item of matched) {
         run(
           "INSERT OR REPLACE INTO blocked_items (item_id, rule_id, matched_at) VALUES (?, ?, ?)",
+          item.id,
+          String(item.ruleId),
+          now,
+        );
+      }
+      for (const item of keywordMatched) {
+        run(
+          "INSERT OR REPLACE INTO blocked_keyword_items (item_id, rule_id, matched_at) VALUES (?, ?, ?)",
           item.id,
           String(item.ruleId),
           now,
@@ -286,7 +360,8 @@ async function runRebuildPass(): Promise<RebuildResult> {
         `SELECT id, source_id, title, summary FROM items WHERE id IN (${ids.map(() => "?").join(",")})`,
         ...ids,
       );
-      patched += applyBlockedRows(rows, rules, false);
+      // 补算要用**本轮同一份规则快照**（正则 + 关键词一起），否则口径会和扫描结果不一致
+      patched += applyBlockedRows(rows, activeRules, false);
       for (const id of ids) applied.add(id);
     }
     if (leftover) {
@@ -296,10 +371,16 @@ async function runRebuildPass(): Promise<RebuildResult> {
     // 指纹只在这一轮真正收尾后才写（S1b）：补算抛错就不会走到这里，下次启动会因为
     // 「指纹还是旧的」重新回填一遍。方向是 fail-safe —— 多跑一轮重建是幂等的，
     // 而「指纹写早了」会让命中集合永久停在旧规则上。
-    markSignature(signature, matched.length, scanned);
+    markSignature(signature, matched.length + keywordMatched.length, scanned);
 
     lastScanScanned = scanned;
-    return { scanned, blocked: matched.length, patched, tookMs: Date.now() - started };
+    return {
+      scanned,
+      blocked: matched.length,
+      keywordBlocked: keywordMatched.length,
+      patched,
+      tookMs: Date.now() - started,
+    };
   } finally {
     rebuildTouched = null;
   }
@@ -311,7 +392,8 @@ async function runRebuildPass(): Promise<RebuildResult> {
  * 老库第一次升级时会把全表命中补上（分批，不长时间持锁）。
  */
 export async function ensureBlockedItemsBackfill(): Promise<RebuildResult | null> {
-  const signature = regexRuleSignature();
+  const rules = loadActiveBlockRules();
+  const signature = `${regexRuleSignature(loadRegexRules(rules))}#${keywordRuleSignature(loadGlobalKeywordRules(rules))}`;
   if (storedSignature() === signature) return null;
   return rebuildRegexBlocked();
 }
@@ -323,7 +405,12 @@ export async function ensureBlockedItemsBackfill(): Promise<RebuildResult | null
  * ensureBlockedItemsBackfill 注释里「沿用表里旧集合」只在已有集合时成立。
  * 已经有一份可用集合、只是规则指纹变了时不必等：旧集合继续过滤，后台跑完再整体替换。
  * 没有正则规则时也不用等：空表就是正确状态，重建是零操作。
+ *
+ * v50 起关键词命中也持久化了，同一个道理：全局关键词规则存在但 `blocked_keyword_items` 是空表时，
+ * 这几秒里所有条目都会放行，所以也要等。
  */
 export function blocklistBackfillNeedsAwait(): boolean {
-  return loadRegexRules().length > 0 && blockedItemCount() === 0;
+  const rules = loadActiveBlockRules();
+  if (loadRegexRules(rules).length > 0 && blockedItemCount() === 0) return true;
+  return loadGlobalKeywordRules(rules).length > 0 && keywordBlockedItemCount() === 0;
 }

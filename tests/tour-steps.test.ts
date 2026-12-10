@@ -5,22 +5,23 @@ import { test } from "node:test";
  * 聚光灯导览的纯逻辑（issue #30 PR-C）。
  *
  * 只测 lib/tour.ts：步骤序列、元素缺失时跳过、自动开始的判定、关闭副作用、seen 读取。
- * DOM 定位/焦点锁/遮罩在 TourOverlay.tsx，用真实渲染验证（不想为一个 overlay 引入 jsdom）。
+ * DOM 定位/焦点锁/遮罩在 TourOverlay.tsx，用真实渲染验证（不想为一个 overlay 引入 jsdom）；
+ * 洞与气泡的几何换算在 tour-layout.test.ts 里单独测。
  */
 
 const { applyTourStart, planTour, shouldAutoStartTour, tourCloseOutcome, tourSeen, tourSeenKey, tourSteps } = await import(
   "../src/web/src/lib/tour.ts"
 );
 
-test("步骤序列固定为 6 步，顺序即产品希望新用户建立的认知顺序", () => {
-  const steps = tourSteps({ loggedIn: false });
+test("步骤序列固定为 8 步，顺序即产品希望新用户建立的认知顺序", () => {
+  const steps = tourSteps({ loggedIn: false, admin: false });
   assert.deepEqual(
     steps.map((s) => s.id),
-    ["channels", "toolbar", "filters", "search", "rss", "push"],
+    ["channels", "toolbar", "filters", "search", "rss", "push", "settings", "appearance"],
   );
   assert.deepEqual(
     steps.map((s) => s.target),
-    ["channels", "toolbar", "filters", "search", "rss", "account"],
+    ["channels", "toolbar", "filters", "search", "rss", "account", "settings", "appearance"],
   );
   for (const step of steps) {
     assert.ok(step.title.length > 1, `${step.id} 需要标题`);
@@ -28,26 +29,49 @@ test("步骤序列固定为 6 步，顺序即产品希望新用户建立的认�
   }
 });
 
-test("未登录时最后一步改成「登录后可用」，其余步骤文案不变", () => {
-  const guest = tourSteps({ loggedIn: false });
-  const member = tourSteps({ loggedIn: true });
+test("未登录时推送那一步改成「登录后可用」，其余步骤文案不变", () => {
+  const guest = tourSteps({ loggedIn: false, admin: false });
+  const member = tourSteps({ loggedIn: true, admin: false });
   assert.equal(guest.length, member.length);
   assert.notEqual(guest[5]!.body, member[5]!.body);
   assert.ok(guest[5]!.body.includes("登录后可用"), "未登录应明说登录后才有");
-  for (let i = 0; i < 5; i += 1) {
-    assert.equal(guest[i]!.body, member[i]!.body, `第 ${i + 1} 步不该因登录态变化`);
+  for (const [i, step] of guest.entries()) {
+    if (i === 5) continue;
+    assert.equal(step.body, member[i]!.body, `第 ${i + 1} 步不该因登录态变化`);
   }
 });
 
+test("设置那一步按「是否已解锁管理区」给不同做法，但指向同一个入口", () => {
+  const admin = tourSteps({ loggedIn: true, admin: true }).find((s) => s.id === "settings")!;
+  const guest = tourSteps({ loggedIn: true, admin: false }).find((s) => s.id === "settings")!;
+  assert.equal(admin.target, "settings");
+  assert.equal(guest.target, "settings");
+  assert.notEqual(admin.body, guest.body, "能改和只能看的用户拿到的指引必须不同");
+  assert.ok(admin.body.includes("数据源运维"), "已解锁管理区：要说清先开采集源");
+  assert.ok(admin.body.includes("站点设置"), "已解锁管理区：要说清再确认访问权限与频道");
+  assert.ok(guest.body.includes("管理区"), "未解锁：要说明这些在管理区、需要站长密码");
+});
+
+test("设置与外观两步都讲到了新用户最缺的信息", () => {
+  const steps = tourSteps({ loggedIn: true, admin: true });
+  const settings = steps.find((s) => s.id === "settings")!;
+  const appearance = steps.find((s) => s.id === "appearance")!;
+  for (const word of ["采集源", "分类与频道", "屏蔽规则", "推送", "账号与登录"]) {
+    assert.ok(settings.body.includes(word), `设置那一步应提到「${word}」`);
+  }
+  assert.ok(appearance.body.includes("深色"), "外观那一步应讲主题");
+  assert.ok(appearance.body.includes("查看导览"), "外观那一步应讲怎么重看导览");
+});
+
 test("元素缺失时跳过该步，而不是卡死或打乱顺序", () => {
-  const steps = tourSteps({ loggedIn: true });
+  const steps = tourSteps({ loggedIn: true, admin: true });
   const all = planTour(steps, () => true);
-  assert.equal(all.length, 6);
+  assert.equal(all.length, 8);
 
   const noFilters = planTour(steps, (target) => target !== "filters");
   assert.deepEqual(
     noFilters.map((s) => s.id),
-    ["channels", "toolbar", "search", "rss", "push"],
+    ["channels", "toolbar", "search", "rss", "push", "settings", "appearance"],
     "缺筛选条时应跳过 filters，其余顺序不变",
   );
 

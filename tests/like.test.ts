@@ -94,8 +94,7 @@ function setLiked(userId: number, itemId: number, liked: boolean): void {
 }
 
 test("迁移：老库重跑 v40 会补回 liked 列，默认 0 且可重复执行", () => {
-  const latest = db.migrate();
-  assert.ok(latest >= 40, `当前迁移版本应已包含 v40，实际 ${latest}`);
+  db.migrate();
 
   const user = makeUser();
   const item = makeItem("like-migrate");
@@ -106,12 +105,29 @@ test("迁移：老库重跑 v40 会补回 liked 列，默认 0 且可重复执�
     iso(0),
   );
 
-  // 模拟加列之前的老库：删索引、删列，把 user_version 回拨到 v40 之前
+  // 模拟加列之前的老库：删索引、删列，把 user_version 回拨到 v40 之前。
+  //
+  // 这里必须写死「v40 之前」的版本号，不能用 latest - 1：迁移是 append-only 的，
+  // v40（liked）的编号不会变，而 latest - 1 会随着后续迁移（v41 users 重建、
+  // v42 items.liked、v43 行为时间戳、v44 结构修复）一起漂移，最后只重跑最后一条，liked 补不回来。
+  //
+  // 前置断言（审查 P2-e）：BEFORE_V40=39 不是一个可以随便改的数字，它依赖两条隐含约定：
+  //   (a) 迁移是 append-only 的 —— 已发布的编号不会被换内容；
+  //   (b) 当前迁移链至少真的走到过 v40。
+  // 这里用 migrate() 的返回值（既有导出，不新增任何导出）把 (b) 钉住：如果迁移链被截短到
+  // 40 以下（例如有人回退/合并掉了 v40 及其之后的迁移），下面的回拨就不再是「回到 v40 之前
+  // 再加回来」，而是回到一个这条链根本没覆盖的版本，用例会以另一种方式悄悄失去意义。
+  // migrate() 返回的是「跑完后的版本号」（= max(起始版本, MIGRATIONS.length)），
+  // 对全新内存库就等于 MIGRATIONS 的段数，所以这条断言等价于「迁移段数 >= 40」。
+  const latestVersion = db.migrate();
+  assert.ok(
+    latestVersion >= 40,
+    `当前迁移链必须至少到 v40，否则本用例的 BEFORE_V40=39 回拨失去意义（实际 ${latestVersion}）`,
+  );
+  const BEFORE_V40 = 39;
   db.run("DROP INDEX IF EXISTS idx_uis_user_liked");
   db.run("ALTER TABLE user_item_states DROP COLUMN liked");
-  // 迁移是 append-only 的：v40（liked）的编号不会变，固定回拨到 39 比 latest-1 稳
-  // （latest-1 在新增 v41 之后会指到 v40，只重跑 v41，liked 就补不回来了）
-  db.run("PRAGMA user_version = 39");
+  db.run(`PRAGMA user_version = ${BEFORE_V40}`);
   db.migrate();
 
   const column = db.get<{ name: string; nn: number; dflt_value: string }>(
@@ -133,7 +149,45 @@ test("迁移：老库重跑 v40 会补回 liked 列，默认 0 且可重复执�
   db.migrate();
 });
 
-test("behaviorWeight：点赞 0.5，starred > liked > read > hidden 取最大值不叠加", () => {
+test("迁移：v43 给 items 补行为时间戳，删掉旧版遗留的 liked 索引", () => {
+  const latest = db.migrate();
+  assert.ok(latest >= 43, `当前迁移版本应已包含 v43，实际 ${latest}`);
+  const itemColumns = () => db.all<{ name: string }>("SELECT name FROM pragma_table_info('items')").map((c) => c.name);
+  const columns = itemColumns();
+  for (const name of ["liked_at", "starred_at", "ignored_at"]) {
+    assert.ok(columns.includes(name), `items 必须补出 ${name}`);
+  }
+  assert.ok(
+    !db.get("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_liked'"),
+    "旧版遗留的 idx_items_liked 必须被 v43 删掉（没有任何查询按 liked 过滤）",
+  );
+
+  // 老库重放：造出「旧版本分支遗留物」（旧编号 v41 建的索引 + 缺失的三列），
+  // user_version 回拨到 41 —— 那是上游 users 重建之后、我们的 v42/v43 之前。
+  // 必须先真的把索引建出来，否则 DROP INDEX IF EXISTS 那行删掉测试照样绿——那是「已验证」的错觉。
+  db.run("CREATE INDEX IF NOT EXISTS idx_items_liked ON items(liked)");
+  for (const name of ["liked_at", "starred_at", "ignored_at"]) {
+    if (itemColumns().includes(name)) db.run(`ALTER TABLE items DROP COLUMN ${name}`);
+  }
+  assert.ok(
+    db.get("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_liked'"),
+    "重放前必须真的存在 idx_items_liked，否则下面的删除断言无意义",
+  );
+  db.run("PRAGMA user_version = 41");
+  db.migrate();
+  assert.equal(
+    db.get("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_liked'"),
+    undefined,
+    "重放 v43 必须删掉旧版遗留的 idx_items_liked",
+  );
+  const replay = itemColumns();
+  for (const name of ["liked_at", "starred_at", "ignored_at"]) {
+    assert.ok(replay.includes(name), `重放后必须补回 ${name}`);
+  }
+  db.migrate(); // 再跑一次不能撞 duplicate column
+});
+
+test("behaviorWeight：点赞 0.5，starred > liked > hidden > read 取一个不叠加", () => {
   const read = iso(0);
   assert.equal(behaviorWeight({ starred: 0, liked: 1, read_at: null, hidden: 0 }), 0.5);
   assert.equal(behaviorWeight({ starred: 1, liked: 1, read_at: read, hidden: 0 }), 1);
@@ -141,6 +195,9 @@ test("behaviorWeight：点赞 0.5，starred > liked > read > hidden 取最大值
   assert.equal(behaviorWeight({ starred: 0, liked: 1, read_at: null, hidden: 1 }), 0.5);
   assert.equal(behaviorWeight({ starred: 0, liked: 0, read_at: read, hidden: 0 }), 0.2);
   assert.equal(behaviorWeight({ starred: 0, liked: 0, read_at: null, hidden: 1 }), -0.5);
+  // 先点开、再关掉：最常见的负反馈路径必须判负，不能被「读过」抢走
+  assert.equal(behaviorWeight({ starred: 0, liked: 0, read_at: read, hidden: 1 }), -0.5);
+  assert.equal(behaviorWeight({ starred: 1, liked: 0, read_at: read, hidden: 1 }), 1, "收藏仍然优先于关闭");
 });
 
 test("API：like / unlike 往返正确，列表与详情带出 liked，且不影响 starred", async () => {
@@ -196,22 +253,40 @@ test("API：未登录不能点赞；批量 like/unlike 与 200 条上限不变",
   const user = makeUser();
   const headers = { ...sessionHeaders(user), "content-type": "application/json" };
   const ids = Array.from({ length: 205 }, () => makeItem("like-batch", 50));
+  const likedRows = () =>
+    db.get<{ n: number }>("SELECT COUNT(*) AS n FROM user_item_states WHERE user_id = ? AND liked = 1", user)?.n;
+  const anyStateRows = () =>
+    db.get<{ n: number }>("SELECT COUNT(*) AS n FROM user_item_states WHERE user_id = ?", user)?.n;
 
-  const liked = await app.request("/api/me/items/batch", { method: "POST", headers, body: JSON.stringify({ ids, action: "like" }) });
+  // 超限必须显式报错（审查 P2-6）：以前是 slice(0, 200) 之后照常执行并回 updated:200，
+  // 调用方以为 250 条全生效、实际后 50 条被静默丢弃。现在 > 200 直接 400，且**一条都不写**。
+  const overflow = await app.request("/api/me/items/batch", { method: "POST", headers, body: JSON.stringify({ ids, action: "like" }) });
+  assert.equal(overflow.status, 400, "205 条超过上限必须返回 400，不能静默截断后返回 200");
+  assert.equal(anyStateRows(), 0, "超限被拒的请求不能留下任何状态行（不是部分写入）");
+
+  // 上限本身没变：恰好 200 条仍然成功，且 200 条全部落库。
+  const exactly200 = ids.slice(0, 200);
+  const liked = await app.request("/api/me/items/batch", { method: "POST", headers, body: JSON.stringify({ ids: exactly200, action: "like" }) });
   assert.equal(liked.status, 200);
-  assert.deepEqual(await liked.json(), { ok: true, updated: 200 }, "批量上限仍是 200 条");
-  assert.equal(
-    db.get<{ n: number }>("SELECT COUNT(*) AS n FROM user_item_states WHERE user_id = ? AND liked = 1", user)?.n,
-    200,
-  );
+  assert.deepEqual(await liked.json(), { ok: true, updated: 200 }, "恰好 200 条（上限）仍然成功");
+  assert.equal(likedRows(), 200, "200 条必须全部落库");
 
   const unliked = await app.request("/api/me/items/batch", { method: "POST", headers, body: JSON.stringify({ ids: ids.slice(0, 3), action: "unlike" }) });
   assert.equal(unliked.status, 200);
   assert.equal(((await unliked.json()) as { updated: number }).updated, 3);
-  assert.equal(
-    db.get<{ n: number }>("SELECT COUNT(*) AS n FROM user_item_states WHERE user_id = ? AND liked = 1", user)?.n,
-    197,
-  );
+  assert.equal(likedRows(), 197, "取消 3 条后只剩 197 条已赞");
+
+  // 批量现在整体包在 tx() 里（审查 P2-6）：中途一条失败 → 整体回滚，不留半写。
+  // 用一个不存在的 item_id 让 FK 违例发生在「已经写过几条之后」，再确认前面那几条没留下痕迹。
+  const before = likedRows();
+  const missingId = 9_000_000_000;
+  const partial = await app.request("/api/me/items/batch", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: [ids[3], ids[4], missingId], action: "unlike" }),
+  });
+  assert.ok(partial.status >= 400, `含不存在 id 的批量必须失败（不是「部分成功」），实际 ${partial.status}`);
+  assert.equal(likedRows(), before, "批量里的写入必须整体回滚，不能留下前两条的半写");
 });
 
 test("个性化：只有点赞行为的用户会得到正向分类倍数（≤ 1.15）", () => {

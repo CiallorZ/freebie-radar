@@ -5,7 +5,7 @@ import { Hono } from "hono";
 /**
  * 账号密码登录（issue #30 PR-B）。
  *
- * 覆盖：v42 users 表重建（id 与外键不变、sessions 仍有效）；scrypt 往返；
+ * 覆盖：v41 users 表重建（id 与外键不变、sessions 仍有效）；scrypt 往返；
  * 不存在用户与错密码耗时接近；失败限流触发与解锁；禁用账号被拒；
  * 改密码必须验证旧密码；管理员重置后旧密码失效；本地账号创建即不可自注册。
  */
@@ -94,7 +94,7 @@ function sessionFor(userId: number): string {
  * 迁移
  * ------------------------------------------------------------------ */
 
-test("v42 迁移：重建 users 表，id 与外键引用不变、sessions 仍然有效", async () => {
+test("v41 迁移：重建 users 表，id 与外键引用不变、sessions 仍然有效", async () => {
   const userId = makeOauthUser();
   const cookie = sessionFor(userId);
   const now = new Date().toISOString();
@@ -115,14 +115,14 @@ test("v42 迁移：重建 users 表，id 与外键引用不变、sessions 仍然
     now,
   );
 
-  // 模拟 v42 之前的老库：补丁列与本地账号索引都不存在
+  // 模拟 v41 之前的老库：补丁列与本地账号索引都不存在
   db.getDb().exec("DROP INDEX IF EXISTS idx_users_password_username");
   db.getDb().exec("DROP INDEX IF EXISTS idx_users_local_username");
   db.getDb().exec("ALTER TABLE users DROP COLUMN password_hash");
   db.getDb().exec("ALTER TABLE users DROP COLUMN password_updated_at");
   db.run("PRAGMA user_version = 40");
   const version = db.migrate();
-  assert.ok(version >= 42, `迁移版本应到 42，实际 ${version}`);
+  assert.ok(version >= 41, `迁移版本应到 41，实际 ${version}`);
 
   const columns = db.all<{ name: string }>("PRAGMA table_info(users)").map((c) => c.name);
   assert.ok(columns.includes("password_hash"), "重建后应有 password_hash");
@@ -151,7 +151,7 @@ test("v42 迁移：重建 users 表，id 与外键引用不变、sessions 仍然
   assert.ok(indexes.includes("idx_users_password_username"), `缺少密码登录用户名唯一索引，实际 ${indexes.join(",")}`);
 });
 
-test("v42 迁移可重复执行：user_version 回拨再跑一次不报错、不漏行", () => {
+test("v41 迁移可重复执行：user_version 回拨再跑一次不报错、不漏行", () => {
   const before = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users")!.n;
   db.run("PRAGMA user_version = 40");
   db.migrate();

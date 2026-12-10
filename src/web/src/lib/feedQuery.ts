@@ -176,9 +176,69 @@ export function feedItemsUrl(ready: boolean, query: string, extra = ""): string 
 /**
  * 个性化排序只在「按分数」视图生效：newest/oldest/expiring/price_asc 下不请求 personal=1，
  * 顺序与改动前逐条一致。服务端还会按有效 sort 再判一次，这里只是不发出误导性请求。
+ *
+ * 第三个参数是「这次请求有可个性化的状态」，不是「已登录」：
+ *   公开站 → 登录用户（个人状态在 user_item_states，访客的状态只在 localStorage）
+ *   自建站 → 恒为真（个人状态在 items 全局列，与有没有账号无关）
+ * 自建站默认不开登录，若仍按 loggedIn 判断，开关与请求都会永远被关掉。
  */
-export function personalizeQueryFlag(sort: string, enabled: boolean, loggedIn: boolean): string {
-  return enabled && loggedIn && sort === "score" ? "&personal=1" : "";
+export function personalizeQueryFlag(sort: string, enabled: boolean, personalizable: boolean): string {
+  return enabled && personalizable && sort === "score" ? "&personal=1" : "";
+}
+
+/**
+ * 个人状态可用性（收藏 / 点赞 / 个性化重排）统一口径，App 与测试共用。
+ *
+ * - 公开站：必须有登录用户。访客的个人状态只在 localStorage，服务端不参与，
+ *   点赞点完刷新就丢，个性化也没有燃料。
+ * - 自建站：个人状态就存在 items 全局列上，与有没有账号无关；若这里跟着登录态走，
+ *   自建站默认不开登录 → 开关与请求永远不会发出。
+ * - **自建站但配了 ADMIN_TOKEN 且当前没解锁**：/api/self/* 会回 401（服务端要求 token，
+ *   见 routes.ts 的 /api/self 分支）。此时不能声称「可用」——按钮亮着但点了必失败，
+ *   比直接置灰更糟（审查 R3-P2-4）。解锁管理区（带上 Bearer）后 identity.isAdmin 为真，
+ *   这里自然恢复可用。
+ * - **自建站但开了登录、当前又是匿名访客**：服务端会拒绝 /api/self/*（审查必改第 6 条）。
+ *   这条必须与读侧一致 —— 读侧（globalStateHidden）把 items 全局个人列整体清零，所以写入
+ *   即使 200 也「刷新就消失」。要么登录走后 /api/me/*，要么把站点登录开关关掉。
+ *
+ * @param adminGate selfhost 上「配了 ADMIN_TOKEN 但当前请求不带管理员凭据」。
+ *   公开站的写入口是 /api/me（登录即可），与此无关，传 false。
+ * @param loginEnabled 站点是否开启了登录（selfhost 可从管理面板打开）。开了之后匿名访客
+ *   不再是「站长本人」，个人状态既写不进也读不回。
+ */
+export function personalStateAvailable(
+  isPublicSite: boolean,
+  loggedIn: boolean,
+  adminGate = false,
+  loginEnabled = false,
+): boolean {
+  if (isPublicSite) return loggedIn;
+  // 开了登录的自建站：匿名访客没有可读回的个人状态，按钮一律置灰（与 /api/self 的 401 同源）。
+  if (loginEnabled && !loggedIn) return false;
+  return !adminGate;
+}
+
+/**
+ * 个人状态的写入落点：必须与「读」一致。
+ *
+ * 有登录用户 → 写 /api/me/*（user_item_states），因为列表、详情、收藏/已关闭视图、统计
+ * 都以「有没有登录用户」为准去读 user_item_states；
+ * 没登录的自建站 → 写 /api/self/*（自建站专用个人状态入口，只写 items 的 starred/liked/
+ * read_at/ignored_at 这几列）。
+ *
+ * 为什么不用 /api/items/*：那两条是**管理写入口**，在自建站的 production 部署（Docker 默认
+ * NODE_ENV=production）或设了 ADMIN_TOKEN 时会被管理区门禁拦掉——未登录访客无从输密码，
+ * 等于点赞/收藏/关闭/标已读永远失败。/api/self/* 放在登录墙之后、管理区门禁之前，
+ * 只写个人列（title/url/category 等条目内容一个字都不碰），status 只允许 active↔ignored
+ * 的受限往返；站点配了 ADMIN_TOKEN 时仍要求先解锁管理区（见 personalStateAvailable 的 adminGate）。
+ *
+ * 以前这里按 isPublicSite 猜，自建站一开登录就会「写 items、读 user_item_states」——
+ * 点完收藏当场消失。
+ */
+export function personalStateWritePath(loggedIn: boolean): { item: (id: number) => string; batch: string } {
+  return loggedIn
+    ? { item: (id: number) => `/api/me/items/${id}`, batch: "/api/me/items/batch" }
+    : { item: (id: number) => `/api/self/items/${id}`, batch: "/api/self/items/batch" };
 }
 
 /**

@@ -20,9 +20,17 @@ export type TourStep = {
 export type TourContext = {
   /** 已登录：推送那一步讲「怎么配」，未登录改成「登录后可用」 */
   loggedIn: boolean;
+  /** 已解锁管理区：设置那一步讲「去改哪两项」，否则讲「这些要站长密码才能改」 */
+  admin: boolean;
 };
 
-/** 六步，顺序即产品希望新用户建立的认知顺序：在哪 → 怎么排 → 怎么筛 → 怎么找 → 怎么订阅 → 怎么收推送 */
+/**
+ * 八步，顺序即产品希望新用户建立的认知顺序：
+ * 在哪 → 怎么排 → 怎么筛 → 怎么找 → 怎么订阅 → 怎么收推送 → 去哪配 → 怎么换外观
+ *
+ * 目标元素允许「桌面/移动两套壳」各挂一个同值的 `data-tour`：找目标时取第一个可见的，
+ * 因此同一份步骤表在两个壳上都能走（见 lib/tourDom.ts）。
+ */
 export function tourSteps(ctx: TourContext): TourStep[] {
   return [
     {
@@ -41,7 +49,7 @@ export function tourSteps(ctx: TourContext): TourStep[] {
       id: "filters",
       target: "filters",
       title: t("筛选条"),
-      body: t("分类、时间、价格、获取方式都在这一行，「高级筛选」里还有最低分、形态与语言。"),
+      body: t("分类、时间、价格、获取方式都在这里；手机上点「筛选条件」展开，「高级筛选」里还有最低分、形态与语言。"),
     },
     {
       id: "search",
@@ -53,7 +61,7 @@ export function tourSteps(ctx: TourContext): TourStep[] {
       id: "rss",
       target: "rss",
       title: t("RSS 订阅"),
-      body: t("点这里能拿到当前筛选的订阅链接；登录后还有套用个人屏蔽规则的专属地址。"),
+      body: t("点这里能拿到当前筛选的订阅链接（手机上先展开「更多工具」）；登录后还有套用个人屏蔽规则的专属地址。"),
     },
     {
       id: "push",
@@ -62,6 +70,20 @@ export function tourSteps(ctx: TourContext): TourStep[] {
       body: ctx.loggedIn
         ? t("在「我的」里绑定自己的 Telegram Bot 或 Webhook，按个人规则收推送，不会打扰别人。")
         : t("登录后可用：绑定自己的 Telegram Bot 或 Webhook，按个人规则收推送。"),
+    },
+    {
+      id: "settings",
+      target: "settings",
+      title: t("设置与后台"),
+      body: ctx.admin
+        ? t("采集源、分类与频道、屏蔽规则、推送、账号与登录都在这里：「账号与通知」管个人项，「站点管理」下的各页管全站项（要站长密码）。第一次进来先动两处：数据源运维里打开采集源，站点设置里确认访问权限与频道。")
+        : t("采集源、分类与频道、屏蔽规则、推送、账号与登录都在「管理区」里，改它需要站长密码；「账号与通知」里能改个人资料、推送渠道与外观。第一次部署先看「数据源运维」和「站点设置」两页。"),
+    },
+    {
+      id: "appearance",
+      target: "appearance",
+      title: t("外观与语言"),
+      body: t("这里切浅色 / 深色与界面语言，选择马上生效并记在这台浏览器里。想再看一遍导览：站点设置 →「入站公告与新手引导」→ 查看导览。"),
     },
   ];
 }
@@ -80,11 +102,6 @@ export function tourSeenKey(version: number): string {
 
 export const ONBOARDING_SEEN_PREFIX = "radar_onboarding_seen_v";
 
-/**
- * 是否在进站时自动开始导览。
- * 首次部署 = 自建站，或公开站但没开登录墙（开了登录墙的话访客只看得到登录页，
- * 不会有频道/筛选这些目标，导览只留给站长在后台手动「查看导览」）。
- */
 /**
  * 是否在进站时自动开始导览。
  * 首次部署 = 自建站，或公开站但没开登录墙（开了登录墙的话访客只看得到登录页，

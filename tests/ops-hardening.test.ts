@@ -48,6 +48,7 @@ test("S4-2 資料保留清理：user_push_logs 照常清理，投递记录（去
 
   // 清理清单自检：user_push_deliveries 不在清单里，任何一天数窗口都不行
   const tables = cleanupTables();
+  // R3-P1-1 之后 items 仍然在清单里（三条：过期非福利 / 过期福利 / AI 判噪硬删 + 一条软删）
   assert.deepEqual(
     [...new Set(tables)].sort(),
     ["digests", "external_cache", "items", "push_log", "runs", "user_push_logs"],

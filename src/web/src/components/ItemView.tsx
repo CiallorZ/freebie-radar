@@ -189,7 +189,7 @@ export function CompactRow({
   onToggleRelated?: (id: number) => void;
   expanded?: boolean;
   showSummary?: boolean;
-  /** 公开站登录用户才有点赞；访客与自建站不显示 */
+  /** 公开站登录用户、以及自建站（单用户，写 items 全局列）显示点赞；公开站访客不显示 */
   canLike?: boolean;
 }) {
   const exp = expiresLabel(item.expires_at);
@@ -419,7 +419,7 @@ export function ItemCard({
   onToggleRelated?: (id: number) => void;
   expanded?: boolean;
   relatedItems?: (Item & { sourceName?: string })[];
-  /** 公开站登录用户才有点赞；访客与自建站不显示 */
+  /** 公开站登录用户、以及自建站（单用户，写 items 全局列）显示点赞；公开站访客不显示 */
   canLike?: boolean;
 }) {
   const exp = expiresLabel(item.expires_at);
@@ -670,7 +670,7 @@ export function ItemDetailDrawer({
   error?: string | null;
   onRetry?: () => void;
   onClassificationSave?: (id: number, patch: ClassificationPatch) => Promise<void>;
-  /** 公开站登录用户才有点赞；访客与自建站不显示 */
+  /** 公开站登录用户、以及自建站（单用户，写 items 全局列）显示点赞；公开站访客不显示 */
   canLike?: boolean;
 }) {
   const exp = expiresLabel(item.expires_at);

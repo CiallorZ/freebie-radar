@@ -50,7 +50,7 @@ import { ActiveFilters, type FilterKey } from "./components/ActiveFilters.tsx";
 import { SourcePanel } from "./components/SourcePanel.tsx";
 import { ADMIN_AUTH_EVENT, getToken } from "./lib/auth.ts";
 import { t } from "./lib/i18n.ts";
-import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedItemsUrl, feedPolicyLabels, feedStateReady, filtersAfterPresetSwitch, inheritedFilterLabels, personalizeQueryFlag, presetAfterSave, readFeedState, requestPreset, resyncPreset, shouldResyncUrl, tabChannels, writeFeedSearch, type FeedState } from "./lib/feedQuery.ts";
+import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedItemsUrl, feedPolicyLabels, feedStateReady, filtersAfterPresetSwitch, inheritedFilterLabels, personalizeQueryFlag, personalStateAvailable, personalStateWritePath, presetAfterSave, readFeedState, requestPreset, resyncPreset, shouldResyncUrl, tabChannels, writeFeedSearch, type FeedState } from "./lib/feedQuery.ts";
 import { configurationBase, configurationScope, readSearchState, readTab, readWorkspaceScope, searchUrl, tabUrl, type Tab, type WorkspaceScope } from "./lib/navigation.ts";
 import {
   guestAddBlock,
@@ -457,8 +457,16 @@ export function App() {
 
   // 公开站未登录时，个人状态全部落 localStorage；登录后用 /api/me/* 云同步
   const guestMode = isPublicSite && !me;
-  // 点赞只对公开站登录用户开放：访客没有云端个人状态，自建站用的是 items 全局状态
-  const canLike = isPublicSite && Boolean(me);
+  // 点赞与个性化重排共用同一份可用性判定（见 lib/feedQuery.ts）：
+  // 公开站要求登录，自建站未配密码时恒可用（个人状态就存在 items 全局列上）；
+  // 自建站**配了 ADMIN_TOKEN 但还没解锁**时 /api/self 会 401，此时置灰并给提示，
+  // 而不是让按钮亮着、点了必然失败（审查 R3-P2-4）。
+  // 开了登录的自建站上，匿名访客的个人状态「写了也读不回」（服务端 401，见 routes.ts 的 /api/self 分支），
+  // 所以同样置灰 —— 写和读必须是同一个身份（审查必改第 6 条）。
+  const adminGateActive = !isPublicSite && Boolean(bootData?.adminConfigured) && !adminReady && !me;
+  const personalStateReady = personalStateAvailable(isPublicSite, Boolean(me), adminGateActive, Boolean(bootData?.loginEnabled));
+  const canLike = personalStateReady;
+  const canPersonalize = personalStateReady;
   const syncGuest = useCallback(() => setGuest(readGuest()), []);
 
   // 入站公告按版本提示，不阻断首次浏览；完整说明由用户主动打开。
@@ -570,7 +578,7 @@ export function App() {
     }
   }, [bootData?.onboarding]);
 
-  const tourStepList = useMemo(() => tourSteps({ loggedIn: Boolean(me) }), [me]);
+  const tourStepList = useMemo(() => tourSteps({ loggedIn: Boolean(me), admin: adminReady }), [adminReady, me]);
 
   const logout = useCallback(async () => {
     try {
@@ -611,7 +619,8 @@ export function App() {
       return next;
     });
   };
-  // P1 个性化排序（实验）：只存本机开关；未登录时请求不带 personal=1，开关也不展示
+  // P1 个性化排序（实验）：开关只存本机。是否真的发 personal=1 由 personalStateAvailable 决定
+  // （公开站要求登录；自建站恒可用，个人状态存在 items 全局列上）。
   const [personalSort, setPersonalSort] = useState(() => {
     try { return localStorage.getItem("radar_personal_sort") === "true"; } catch { return false; }
   });
@@ -793,8 +802,10 @@ export function App() {
     ? `&ids=${(preset === "starred" ? guest.starred : guest.hidden).slice(0, 100).join(",") || "0"}` : "";
   // 用请求口径（降级时是固定视图）而不是 state 里的频道 preset；query 是 memo 化的，
   // 不能在这里重新 buildFeedQuery —— 那会让 since 每次渲染都变、请求串持续触发重发（S5）。
+  // 两边合并：上游的登录墙门禁（feedReady && !wallMode）+ 本分支的可用性判定（canPersonalize）。
+  // canPersonalize 在公开站等价于 Boolean(me)，自建站恒为真 —— 否则自建站永远不发 personal=1。
   // 续取与首屏用同一条请求口径（含 personal=1），否则第二页起排序会与第一页不一致。
-  const itemsExtra = guestIds + personalizeQueryFlag(sort, personalSort, Boolean(me));
+  const itemsExtra = guestIds + personalizeQueryFlag(sort, personalSort, canPersonalize);
   const items = useApi<{ total: number; items: Item[]; nextCursor?: string | null }>(feedItemsUrl(feedReady && !wallMode, query, itemsExtra), identityScope);
   // E9 前端接入键集分页：首屏只取 100 条，点“加载更多”用后端 nextCursor 续取，
   // 追加进当前列表；换筛选条件时 useApi 重新拉第一页，追加内容随之清空。
@@ -952,7 +963,20 @@ export function App() {
         }
         return;
       }
-      const url = isPublicSite ? `/api/me/items/${id}` : `/api/items/${id}`;
+      // 自建站配了 ADMIN_TOKEN 且还没解锁：/api/self 必回 401。直接给一句能执行的提示，
+      // 而不是让用户点完看到一条「个人状态写入口需要管理密码」的原始报错（审查 R3-P2-4）。
+      if (adminGateActive) {
+        notify(t("个人功能需要解锁管理区后才能使用（本站在自建模式下配置了管理员密码）"));
+        return;
+      }
+      // 必改第 6 条：开了登录的自建站上匿名访客不是站长本人 —— 服务端会 401，读侧也会清零。
+      // 这里先拦一句（而不是发出一次注定失败的请求），提示必须能执行：登录或关掉登录开关。
+      if (!personalStateReady) {
+        notify(t("本站已开启登录：请先登录再使用个人功能"));
+        return;
+      }
+      // 写入落点必须与「读」一致，规则收在 lib/feedQuery.ts 里以便测试。
+      const url = personalStateWritePath(Boolean(me)).item(id);
       const res = await fetch(url, {
         method: "PATCH",
         headers: { "content-type": "application/json" },
@@ -965,12 +989,16 @@ export function App() {
       }
       items.reload();
       stats.reload();
+      // 每日精选页是**另一份数据源**（GET /api/digests/:date），与列表互不联动：
+      // 不在这里一起刷，日报页点完赞图标永远不变，用户会以为没点上（P1-7）。
+      // 只有当前在日报页时才真的发请求（用户不在该 tab 时 url 为 null，reload 只会推高 nonce）。
+      if (tab === "digest") digestDetail.reload();
       if (detail && detail.id === id) {
         const next = await fetch(`/api/items/${id}`).then((r) => r.json());
         setDetail((current) => current?.id === id ? next as Item : current);
       }
     },
-    [items, stats, detail, guestMode, isPublicSite, syncGuest, notify, bootData],
+    [items, stats, detail, guestMode, me, syncGuest, notify, bootData, digestDetail, tab, adminGateActive, personalStateReady],
   );
 
   const addRule = useCallback(
@@ -1061,7 +1089,17 @@ export function App() {
       notify(t("已在本机把 {n} 条标为已读", { n: unreadIds.length }));
       return;
     }
-    const res = await fetch(isPublicSite ? "/api/me/items/batch" : "/api/items/batch", {
+    if (adminGateActive) {
+      notify(t("个人功能需要解锁管理区后才能使用（本站在自建模式下配置了管理员密码）"));
+      return;
+    }
+    // 同 patch：开了登录的自建站上匿名访客的个人状态写不进也读不回（必改第 6 条）。
+    if (!personalStateReady) {
+      notify(t("本站已开启登录：请先登录再使用个人功能"));
+      return;
+    }
+    // 同 patch：有登录态写个人状态表，没登录的自建站写 items 全局列。
+    const res = await fetch(personalStateWritePath(Boolean(me)).batch, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ ids: unreadIds, action: "read" }),
@@ -1070,7 +1108,7 @@ export function App() {
     notify(t("已将本页 {n} 条标为已读", { n: unreadIds.length }));
     items.reload();
     stats.reload();
-  }, [items, stats, notify, guestMode, isPublicSite, syncGuest, guest, preset, unreadOnly]);
+  }, [items, stats, notify, guestMode, me, syncGuest, guest, preset, unreadOnly, adminGateActive, personalStateReady]);
 
 // 访客本地隐藏 / 收藏 / 已读与本地屏蔽词在客户端生效；登录用户由服务端按 user_item_states 过滤
   const visible = guestMode ? selectGuestItems(items.data?.items ?? [], guest, preset, unreadOnly) : items.data?.items ?? [];
@@ -1260,10 +1298,12 @@ export function App() {
             <button type="button" onClick={() => setWelcomeOpen(true)} className={ICON_BTN} title={t("站点说明与使用提示")}>
               <BookOpen size={14} />
             </button>
-            {themeNode}
-            {langNode}
+            <span className="flex items-center gap-1" data-tour="appearance">
+              {themeNode}
+              {langNode}
+            </span>
             <details className="feed-more">
-              <summary aria-label={t("更多工具")} title={t("更多工具")}><MoreHorizontal size={16} aria-hidden="true" /></summary>
+              <summary aria-label={t("更多工具")} title={t("更多工具")} data-tour="rss"><MoreHorizontal size={16} aria-hidden="true" /></summary>
               <div className="feed-more-menu">
                 <button type="button" onClick={() => setRssOpen(true)}><Globe2 size={14} /> {t("RSS 订阅")}</button>
                 <a href={REPO_URL} target="_blank" rel="noreferrer"><Github size={14} /> GitHub</a>
@@ -1280,8 +1320,10 @@ export function App() {
         <div className="mt-2 hidden items-center gap-1 px-1 lg:mt-0 lg:flex">
           {helpRssNode}
           {githubNode}
-          {themeNode}
-          {langNode}
+          <span className="flex items-center gap-1" data-tour="appearance">
+            {themeNode}
+            {langNode}
+          </span>
           <div className="ml-auto min-w-0" data-tour="account">{accountNode}</div>
         </div>
 
@@ -1414,6 +1456,7 @@ export function App() {
               key={t.key}
               type="button"
               data-tab={t.key}
+              data-tour={t.key === (adminReady ? "site" : "admin") ? "settings" : undefined}
               aria-label={t.label}
               aria-current={tab === t.key ? "page" : undefined}
               onClick={() => handleTab(t.key)}
@@ -1570,6 +1613,7 @@ export function App() {
                   <span className="pointer-events-none absolute inset-y-0 -left-4 w-4 bg-gradient-to-l from-surface to-transparent" aria-hidden="true" />
                   <button
                     type="button"
+                    data-tour="filters"
                     onClick={() => setMobileFilterBar((v) => !v)}
                     className={
                       "relative inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors " +
@@ -1600,9 +1644,9 @@ export function App() {
                 showSummary={showRowSummary}
                 canToggleSummary={viewMode === "compact"}
                 onToggleSummary={toggleRowSummary}
-                canMarkRead={visible.some((item) => !item.read)}
+                canMarkRead={personalStateReady && visible.some((item) => !item.read)}
                 onMarkRead={() => void markVisibleRead()}
-                canPersonalize={Boolean(me)}
+                canPersonalize={canPersonalize}
                 personalAvailable={sort === "score"}
                 personal={personalSort}
                 onTogglePersonal={togglePersonalSort}
@@ -2038,6 +2082,7 @@ export function App() {
               pickedDate={pickedDate}
               onPickDate={setPickedDate}
               canAdmin={adminReady}
+              canLike={canLike}
               onRunDaily={async () => {
                 notify(t("正在生成今日精选…"));
                 const res = await fetch("/api/digests/run", { method: "POST" });

@@ -214,6 +214,10 @@ codes: parseCodes(cur.codes),
               is_free = ?,
               tags = ?,
               status = ?,
+              -- 关闭来源（审查必改第 1 条）：AI 把条目从 review 推进到 ignored 时落 'ai'，
+              -- 保留策略据此硬删；用户亲手关闭的行保持 'user'（AI 复判不改写别人的来源）。
+              -- 只有「本次由 AI 关闭」才写，其余传 NULL → COALESCE 保留原值。
+              ignored_by = COALESCE(?, ignored_by),
               ai_reviewed_at = ?
         WHERE id = ?`,
       JSON.stringify({ ...verdict, keep: effectiveKeep, kind: finalKind, category: autoCategory, obtain: finalObtain }),
@@ -227,6 +231,9 @@ codes: parseCodes(cur.codes),
       priceInfo.isFree ? 1 : 0,
       mergedTags,
       nextStatus,
+      // 本次是否「由 AI 关闭」：只有 review → ignored 这一跳算。已经 ignored 的行（用户关的）
+      // 传 NULL，SQL 里的 COALESCE 会把原来源留在行上（审查必改第 1 条）。
+      nextStatus === "ignored" && cur.status !== "ignored" ? "ai" : null,
       new Date().toISOString(),
       itemId,
     );

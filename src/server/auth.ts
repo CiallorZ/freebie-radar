@@ -80,6 +80,12 @@ export type Identity = {
   user: AuthUser | null;
   /** 管理权限只认 ADMIN_TOKEN，与 OAuth 身份完全正交 */
   isAdmin: boolean;
+  /**
+   * 「**通过管理凭据认证**」的管理员（Bearer == ADMIN_TOKEN）。
+   * 无密码开发模式下的隐式 isAdmin 在这里是 false：它只为向后兼容旧部署，
+   * 不证明请求方是站长本人（复验第 6 条：开了登录的自建站上匿名访客不能借它读写站长状态）。
+   */
+  adminVerified: boolean;
   /** 管理区是否处于「没有可用密码」的锁定状态 */
   adminLocked: boolean;
   access: AccessControl;
@@ -150,23 +156,30 @@ function userFromSession(c: Context): AuthUser | null {
  *   2. selfhost 且没配 ADMIN_TOKEN → 视为管理员（向后兼容旧部署）
  *   3. Bearer 与 ADMIN_TOKEN 定长摘要相等 → 管理员
  * 绝不因为「登录了 LINUX DO」而提权。
+ *
+ * `adminVerified` 单独标出「**真的用管理凭据认证过**」的那一种（只有第 3 条）：
+ * 第 2 条是「无密码开发模式下的隐式管理员」，它只是为了不把老部署管死，
+ * 不代表请求方就是站长本人（复验第 6 条：开了登录的自建站上，匿名访客不能借它读写站长状态）。
  */
 export function resolveIdentity(c: Context): Identity {
   const access = getAccessControl();
   const user = userFromSession(c);
   const token = config.adminToken;
   let isAdmin = false;
+  let adminVerified = false;
   if (!token) {
     isAdmin = !adminLocked && adminHostAllowed(c);
   } else {
     const auth = c.req.header("authorization") ?? "";
     const given = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
     isAdmin = adminHostAllowed(c) && Boolean(given) && timingSafeEqualStr(given, token);
+    adminVerified = isAdmin;
   }
   return {
     siteMode,
     user,
     isAdmin,
+    adminVerified,
     adminLocked,
     access,
     personalSuspended: !access.loginEnabled && access.suspendUserSessionsOnClose,

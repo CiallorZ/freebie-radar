@@ -5,6 +5,12 @@ export type BlockRule = {
   pattern: string;
   mode: "keyword" | "regex";
   scope: string;
+  /**
+   * 出处：`site` = 站点全局规则（`block_rules`），`user` = 个人规则（`user_block_rules`）。
+   * 只有 `site` + `scope='all'` 的关键词规则会走持久化命中表；个人规则必须留在 SQL 里逐条判，
+   * 否则一个人的屏蔽词会变成全站屏蔽。缺省按 `site` 处理（历史调用方都不知道这个字段）。
+   */
+  origin?: "site" | "user";
   enabled: number;
   created_at: string;
 };
