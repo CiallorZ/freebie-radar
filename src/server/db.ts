@@ -842,6 +842,12 @@ const MIGRATIONS: MigrationEntry[] = [
       CREATE INDEX IF NOT EXISTS idx_blocked_keyword_items_rule ON blocked_keyword_items(rule_id);
     `);
   }),
+  /* v51：失败源指数退避（E1）：记连续失败次数，调度按 interval × 2^n 拉长，上限 24 小时。
+     原我方 v32；上游链已到 v50，追加到链尾，不做整条 renumber。
+     线上库早已有这一列（v32 时已加），applySqlMigration 的 duplicate-column 重放会跳过已存在的列。 */
+  `
+  ALTER TABLE sources ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 /**
  * 迁移链的段数 = 最新 user_version。

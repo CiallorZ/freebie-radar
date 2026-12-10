@@ -800,12 +800,38 @@ export function App() {
     const stats = useApi<Stats>(feedReady && !wallMode ? (statsQuery ? `/api/stats?${statsQuery}` : "/api/stats") : null, identityScope);
   const guestIds = guestMode && (preset === "starred" || preset === "hidden")
     ? `&ids=${(preset === "starred" ? guest.starred : guest.hidden).slice(0, 100).join(",") || "0"}` : "";
-  // 用请求口径（降级时是固定视图）而不是 state 里的频道 preset
   // 用请求口径（降级时是固定视图）而不是 state 里的频道 preset；query 是 memo 化的，
   // 不能在这里重新 buildFeedQuery —— 那会让 since 每次渲染都变、请求串持续触发重发（S5）。
   // 两边合并：上游的登录墙门禁（feedReady && !wallMode）+ 本分支的可用性判定（canPersonalize）。
   // canPersonalize 在公开站等价于 Boolean(me)，自建站恒为真 —— 否则自建站永远不发 personal=1。
-  const items = useApi<{ total: number; items: Item[] }>(feedItemsUrl(feedReady && !wallMode, query, guestIds + personalizeQueryFlag(sort, personalSort, canPersonalize)), identityScope);
+  // 续取与首屏用同一条请求口径（含 personal=1），否则第二页起排序会与第一页不一致。
+  const itemsExtra = guestIds + personalizeQueryFlag(sort, personalSort, canPersonalize);
+  const items = useApi<{ total: number; items: Item[]; nextCursor?: string | null }>(feedItemsUrl(feedReady && !wallMode, query, itemsExtra), identityScope);
+  // E9 前端接入键集分页：首屏只取 100 条，点“加载更多”用后端 nextCursor 续取，
+  // 追加进当前列表；换筛选条件时 useApi 重新拉第一页，追加内容随之清空。
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  useEffect(() => { setLoadingMore(false); setLoadMoreError(null); }, [query, itemsExtra]);
+  const loadMore = useCallback(async () => {
+    const cursor = items.data?.nextCursor;
+    if (!cursor || loadingMore || items.loading) return;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const res = await fetch(`/api/items?${query}${itemsExtra}&cursor=${encodeURIComponent(cursor)}`);
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({})) as { error?: string };
+        throw new Error(body.error ?? `${res.status} ${res.statusText}`);
+      }
+      const page = await res.json() as { total: number; items: Item[]; nextCursor?: string | null };
+      // 后续页的 total 是剩余估计值，保留第一页的 total 作总数
+      items.update((cur) => cur ? { ...cur, items: [...cur.items, ...page.items], nextCursor: page.nextCursor ?? null } : cur);
+    } catch (e: unknown) {
+      setLoadMoreError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [items, query, itemsExtra, loadingMore]);
   // A workspace is explicit; administrator authentication never replaces personal settings.
   const effectiveScope = configurationScope(workspaceScope, isPublicSite, Boolean(me));
   const rulesBase = bootData ? configurationBase(workspaceScope, isPublicSite, Boolean(me), adminReady) : null;
@@ -1977,6 +2003,22 @@ export function App() {
                     <button type="button" onClick={() => { resetFilters(); setPreset("all"); }} className="rounded-md bg-solid px-4 py-2 text-[12px] font-medium text-on-solid hover:bg-solid-hover">{t("浏览全部收录")}</button>
                   </div>
                 </div>
+              )}
+              {!items.loading && !items.error && visible.length > 0 && items.data?.nextCursor && (
+                <div className="flex flex-col items-center gap-2 px-6 py-6">
+                  <div className="text-[12px] text-ink-500">{t("已加载 {n} / 共 {total} 条", { n: visible.length, total: items.data.total })}</div>
+                  <button type="button" onClick={loadMore} disabled={loadingMore} className="rounded-md border border-ink-200 px-5 py-2 text-[13px] font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-50">
+                    {loadingMore ? t("加载中…") : t("加载更多")}
+                  </button>
+                  {loadMoreError && (
+                    <div className="text-[12px] text-ink-500">
+                      {t("加载失败：")}{loadMoreError} <button type="button" onClick={loadMore} className="ml-1 underline">{t("重试")}</button>
+                    </div>
+                  )}
+                </div>
+              )}
+              {!items.loading && !items.error && visible.length > 0 && !items.data?.nextCursor && items.data && (
+                <div className="py-5 text-center text-[12px] text-ink-400">{t("已加载全部 {n} 条", { n: visible.length })}</div>
               )}
             </>
           )}
