@@ -1,5 +1,53 @@
 # 变更记录
 
+## v1.8.1 — 2026-12-11
+
+这一版只修一处装错地址的问题：App 的默认接口地址不再指向模拟器别名，正式包装上就连线上站点。
+
+### 修复
+
+- **App 默认接口地址**：`defaultBaseUrl` 从 `http://10.0.2.2:8788` 改为 `https://radar.zichuanlan.top`。
+  `10.0.2.2` 是 Android 模拟器访问宿主机的固定别名，真机上等于一个不存在的内网地址；
+  本地调试改用 `--dart-define=RADAR_BASE_URL=http://10.0.2.2:8788`（模拟器）或
+  `http://<内网IP>:8788`（真机）覆盖，也可在 App 内右上角改
+- **发版包显式传线上地址**：`app-release.yml` 的通用包与按 ABI 拆分两个构建步骤都加
+  `--dart-define=RADAR_BASE_URL=https://radar.zichuanlan.top`，发布包不再依赖代码里的默认值
+
+## v1.8.0 — 2026-12-11
+
+这一版是手机 App：Flutter Android 客户端上线，含列表 / 详情 / 频道 / 搜索 / 登录与个人状态，并打通 release 签名与发版自动出 APK。
+
+### 新增
+
+- **手机端 App 上线**：新增 `app/`（Flutter Android），从 P0 骨架推进到可用版：列表、频道 tab、
+  搜索与筛选、详情、登录，以及收藏 / 已读 / 关闭三个个人动作
+- **列表与频道 tab**：`GET /api/items` 走真实口径（预设、搜索、时间窗、分类、类型、获取方式、
+  最低分、单源、只看免费），下拉刷新 + 触底分页按 `offset` 递增，到底显示「已经到底了 · 共 N 条」；
+  频道 tab 运行时读 `GET /api/taxonomy` 的 `channels`，不硬编码，登录后追加「我的收藏 / 已关闭」
+- **详情与正文渲染**：`GET /api/items/:id`，正文由自写的白名单解析器转成富文本——保留
+  `p` / `h*` / `ul` / `li` / `strong` / `code` / `a` 的层级与样式，丢弃 `script`、`on*` 事件属性
+  与 `javascript:` 链接，不嵌 WebView
+- **登录与个人状态**：`POST /api/auth/password/login`，会话 cookie 存 `flutter_secure_storage`
+  （不落明文口令）；收藏 / 已读 / 关闭走 `PATCH /api/me/items/:id`，列表与详情共享同一份状态。
+  未登录时已读只落本地，收藏与关闭弹登录引导，不静默失败
+- **release 签名**：签名材料按 `app/android/key.properties` → `ANDROID_KEYSTORE_*` 环境变量 →
+  debug 签名回退的顺序取；CI 用 `apksigner` 校验证书必须是 `CN=ZiChuanLan`，不是就判失败
+- **发版自动出 APK**：新增 `app-release.yml`，等 `Release` 成功后构建通用包与 arm64-v8a 分包，
+  挂到同一个 Release 上，文件名形如 `radar-<版本>-universal.apk` / `radar-<版本>-arm64-v8a.apk`
+
+### 修复
+
+- 频道 tab 高亮不跟查询参数走，切频道后 tab 停在旧值
+- 详情页「获取方式」直接显示 `free` 这类 key，不是中文名
+- 改接口地址的弹窗标签仍写着 `baseUrl`
+
+### 其他 / 内部改动
+
+- 打 `v*` tag 仍只重建站点镜像，App 的 APK 由 `app-release.yml` 补到同一个 Release；
+  `workflow_dispatch` 只出 artifact、不碰 Release
+- 装过 debug 签名包的手机会拒绝覆盖安装（`INSTALL_FAILED_UPDATE_INCOMPATIBLE`），需先卸载；
+  keystore 与口令丢失后，已装的 App 无法覆盖升级
+
 ## v1.7.1 — 2026-12-09
 
 这一版把 v1.7.0 上线后卡死的问题修掉了：列表请求从 6 秒级降到百毫秒级，并修好首次部署的聚光灯导览。

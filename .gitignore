@@ -25,3 +25,17 @@ __pycache__/
 # 评审/审查临时工作区
 .qa-*/
 .qa3/
+
+# Flutter 客户端（app/）：产物与机器相关配置一律不入库
+app/.dart_tool/
+app/build/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/*.iml
+app/.idea/
+app/android/.gradle/
+app/android/local.properties
+app/android/key.properties
+
+# release 签名材料放在仓库根下的 .app-keys/（radar-release.jks + credentials.txt），绝不入库
+/.app-keys/

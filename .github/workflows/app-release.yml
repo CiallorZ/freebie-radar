@@ -1,0 +1,200 @@
+name: App Release
+
+# tag（v*）发版时，Release 工作流先建好 Release 并写中文正文；本工作流等它成功后再把
+# release 签名的 APK 挂到同一个 Release 上，避免两个工作流抢同一个 Release。
+# workflow_dispatch 只构建 + 传 artifact，不碰 Release，用来验证链路。
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "只构建不发布时的版本名（如 1.7.1）；留空取 app/pubspec.yaml"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: app-release-${{ github.event.workflow_run.head_branch || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    if: >-
+      github.repository == 'ZiChuanLan/freebie-radar' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        startsWith(github.event.workflow_run.head_branch, 'v')))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # workflow_run 的 head_branch 就是 tag；dispatch 时是分支名
+          ref: ${{ github.event.workflow_run.head_branch || github.ref_name }}
+
+      - name: 解析版本号
+        id: ver
+        env:
+          RUN_TAG: ${{ github.event.workflow_run.head_branch }}
+          DISPATCH_NAME: ${{ github.event.inputs.version_name }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_run" ]; then
+            TAG="$RUN_TAG"
+            NAME="${TAG#v}"
+          else
+            TAG=""
+            NAME="$DISPATCH_NAME"
+            if [ -z "$NAME" ]; then
+              NAME="$(sed -n 's/^version: *\([^+]*\).*/\1/p' app/pubspec.yaml | head -1)"
+            fi
+          fi
+          if [ -z "$NAME" ]; then
+            echo "::error::解析不出版本名"
+            exit 1
+          fi
+          CODE=$(( ${{ github.run_number }} * 100 + ${{ github.run_attempt }} ))
+          {
+            echo "tag=$TAG"
+            echo "name=$NAME"
+            echo "code=$CODE"
+          } >> "$GITHUB_OUTPUT"
+          echo "版本名 $NAME，versionCode $CODE，tag ${TAG:-(无，仅构建)}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: 解码 release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "::error::缺少 secret ANDROID_KEYSTORE_BASE64，不能做 release 签名"
+            exit 1
+          fi
+          KEYSTORE="$RUNNER_TEMP/radar-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+          echo "KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
+          ls -l "$KEYSTORE"
+
+      - name: 写 key.properties
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          # 值只写不打印
+          {
+            echo "storeFile=$KEYSTORE_PATH"
+            echo "storePassword=$ANDROID_KEYSTORE_PASSWORD"
+            echo "keyAlias=$ANDROID_KEY_ALIAS"
+            echo "keyPassword=$ANDROID_KEY_PASSWORD"
+          } > app/android/key.properties
+
+      - name: flutter pub get
+        working-directory: app
+        run: flutter pub get
+
+      - name: flutter analyze
+        working-directory: app
+        run: flutter analyze
+
+      - name: flutter test
+        working-directory: app
+        run: flutter test
+
+      - name: 构建通用 release APK
+        working-directory: app
+        env:
+          VERSION_NAME: ${{ steps.ver.outputs.name }}
+          VERSION_CODE: ${{ steps.ver.outputs.code }}
+        run: flutter build apk --release --dart-define=RADAR_BASE_URL=https://radar.zichuanlan.top --build-name "$VERSION_NAME" --build-number "$VERSION_CODE"
+
+      - name: 构建按 ABI 拆分的 release APK
+        working-directory: app
+        env:
+          VERSION_NAME: ${{ steps.ver.outputs.name }}
+          VERSION_CODE: ${{ steps.ver.outputs.code }}
+        run: flutter build apk --release --split-per-abi --dart-define=RADAR_BASE_URL=https://radar.zichuanlan.top --build-name "$VERSION_NAME" --build-number "$VERSION_CODE"
+
+      - name: 收集产物
+        env:
+          VERSION_NAME: ${{ steps.ver.outputs.name }}
+        run: |
+          set -euo pipefail
+          OUT="app/build/app/outputs/flutter-apk"
+          mkdir -p dist
+          cp "$OUT/app-release.apk" "dist/radar-${VERSION_NAME}-universal.apk"
+          cp "$OUT/app-arm64-v8a-release.apk" "dist/radar-${VERSION_NAME}-arm64-v8a.apk"
+          ls -lh dist
+
+      - name: 校验签名（必须是 release key）
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          APKSIGNER="$(ls "$SDK_DIR"/build-tools/*/apksigner | sort -V | tail -1)"
+          {
+            echo "### apksigner verify"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for f in dist/*.apk; do
+            OUT="$("$APKSIGNER" verify --print-certs "$f")"
+            echo "$f" >> "$GITHUB_STEP_SUMMARY"
+            echo "$OUT" | head -2 >> "$GITHUB_STEP_SUMMARY"
+            echo "$OUT" | head -2
+            if ! echo "$OUT" | grep -q "DN: CN=ZiChuanLan"; then
+              echo "::error::$f 不是 release key 签名"
+              exit 1
+            fi
+          done
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-apk-${{ steps.ver.outputs.name }}
+          path: dist/*.apk
+          retention-days: 14
+
+      - name: 挂到 GitHub Release（tag 发版时）
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAG:-}" ]; then
+            echo "::error::workflow_run 触发但没拿到 tag"
+            exit 1
+          fi
+          # Release 由 release.yml 建好，这里只补附件；刚建好时可能有秒级延迟，重试几次
+          for i in 1 2 3 4 5; do
+            if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              break
+            fi
+            echo "Release $TAG 还不可见，第 $i 次重试"
+            sleep 6
+          done
+          gh release upload "$TAG" dist/*.apk --clobber -R "$GITHUB_REPOSITORY"
+          echo "已挂到 $TAG：" >> "$GITHUB_STEP_SUMMARY"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
+
+      - name: 清理签名材料
+        if: always()
+        run: |
+          rm -f app/android/key.properties
+          rm -f "${RUNNER_TEMP}/radar-release.jks"

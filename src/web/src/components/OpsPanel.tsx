@@ -12,6 +12,7 @@ import {
 } from "../lib/sources.ts";
 import type { RetentionSettings, Run, Source, SourceQuality } from "../types.ts";
 import { DEFAULT_FIXED_CATEGORIES } from "../../../shared/source-classification.ts";
+import { humanizeSourceError, nextRetryText } from "../../../shared/source-error.ts";
 import { ClassificationPanel } from "./ClassificationPanel.tsx";
 
 const INTERVAL_OPTIONS = [
@@ -1263,7 +1264,26 @@ export function OpsPanel({
                       )}
                     </div>
 
-                    {s.last_error && <div className="mt-1.5 font-mono text-[11px] text-alert">{s.last_error}</div>}
+                    {s.last_error && (
+                      <div className="mt-1.5 text-[12px] leading-relaxed">
+                        {(() => {
+                          const hint = humanizeSourceError(s.last_error);
+                          if (!hint) return null;
+                          const retry = nextRetryText(s.interval_sec, s.consecutive_failures ?? 0, s.last_run_at);
+                          return (
+                            <div>
+                              <span className="font-medium text-alert">{t(hint.title)}</span>
+                              <span className="text-ink-500">
+                                {" — "}
+                                {t(hint.advice)}
+                                {retry ? `，${retry}` : ""}
+                              </span>
+                            </div>
+                          );
+                        })()}
+                        <div className="mt-0.5 font-mono text-[11px] text-alert/70">{s.last_error}</div>
+                      </div>
+                    )}
 
                     <div className="mt-2 flex items-center gap-2">
                       <button
@@ -1399,8 +1419,12 @@ export function OpsPanel({
                             {s.last_status ?? t("未运行")}
                           </span>
                         </td>
-                        <td className="max-w-[220px] truncate px-2 py-2.5 font-mono text-[11px]" title={s.last_error ?? ""}>
-                          {s.last_error ? <span className="text-alert">{s.last_error}</span> : <span className="text-ink-300">—</span>}
+                        <td className="max-w-[220px] truncate px-2 py-2.5 text-[11px]" title={s.last_error ?? ""}>
+                          {s.last_error ? (
+                            <span className="text-alert">{t(humanizeSourceError(s.last_error)?.title ?? "采集失败")}</span>
+                          ) : (
+                            <span className="text-ink-300">—</span>
+                          )}
                         </td>
                         <td className="px-4 py-2.5 text-right">
                           <div className="inline-flex items-center justify-end gap-1.5">
