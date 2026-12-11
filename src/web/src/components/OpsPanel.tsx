@@ -1634,7 +1634,8 @@ export function OpsPanel({
                 { key: "ignoredDays" as const, label: t("手动关闭"), hint: t("天") },
                 { key: "pushLogDays" as const, label: t("推送日志"), hint: t("天") },
                 { key: "digestDays" as const, label: t("每日精选"), hint: t("天") },
-                { key: "runDays" as const, label: t("运行记录"), hint: t("天") },
+                { key: "runsDays" as const, label: t("采集运行记录"), hint: t("天") },
+                { key: "failedRunsDays" as const, label: t("失败运行记录"), hint: t("天") },
                 { key: "cacheDays" as const, label: t("外部检索缓存"), hint: t("天") },
               ].map((f) => (
                 <label key={f.key} className="block rounded-lg border border-ink-200 bg-surface-hover p-3">

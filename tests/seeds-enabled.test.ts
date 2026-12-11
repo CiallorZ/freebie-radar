@@ -71,7 +71,9 @@ test("管理员手动启用某个种子禁用的源后，重新 seed 不会把�
 test("其它源不受影响：默认启用的仍是启用，禁用的仍是禁用", () => {
   assert.equal(enabledOf("linuxdo-welfare"), 1, "默认启用的源保持启用");
   assert.equal(enabledOf("v2ex-free"), 1, "默认启用的源保持启用");
-  assert.equal(enabledOf("linuxdo-resource"), 0, "种子里禁用、管理员没动过的源保持禁用");
+  // 我方 fork 与上游不同：LINUX DO 资源荟萃在我方生产上是启用的（线上 590 条、interval 600），
+  // 种子里保持启用；上游生产侧关掉了它，所以上游原断言是 0。
+  assert.equal(enabledOf("linuxdo-resource"), 1, "我方种子里启用、生产也在跑的源保持启用");
 });
 
 test("采集调度只挑 enabled = 1 的源（禁用源不会被调度）", async () => {

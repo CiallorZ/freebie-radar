@@ -684,12 +684,95 @@ function applyUserStates<T extends { id: number; starred: boolean; liked: boolea
 }
 
 const SORTS: Record<string, string> = {
-  score: "score DESC, COALESCE(published_at, first_seen_at) DESC",
-  newest: "COALESCE(published_at, first_seen_at) DESC",
-  oldest: "COALESCE(published_at, first_seen_at) ASC",
-  expiring: "CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END ASC, expires_at ASC, score DESC",
-  price_asc: "CASE WHEN is_free = 1 THEN 0 WHEN price IS NOT NULL THEN price ELSE 999999 END ASC, score DESC",
+  score: "score DESC, COALESCE(published_at, first_seen_at) DESC, id DESC",
+  newest: "COALESCE(published_at, first_seen_at) DESC, id DESC",
+  oldest: "COALESCE(published_at, first_seen_at) ASC, id ASC",
+  expiring: "CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END ASC, expires_at ASC, score DESC, id DESC",
+  price_asc: "CASE WHEN is_free = 1 THEN 0 WHEN price IS NOT NULL THEN price ELSE 999999 END ASC, score DESC, id DESC",
 };
+/**
+ * 键集分页（E9）：/api/items 支持 cursor 参数，替代深 offset 翻页。
+ * cursor 是 base64url 编码的 JSON 数组，按当前 sort 的排序键取值，末尾总有 id 兜底，
+ * 同键值多行时也不丢不重；offset 只保留给管理端小表，前端翻页应传 cursor。
+ * 旧问题：merge 模式 fetchLimit 上限 600 + offset 切片，翻深了就取不到数据、total 还是
+ * 估算值；cursor 让每一页都从上一页末尾继续取，翻到底也不会断。cursor 翻页时 total
+ * 为剩余估计值（COUNT 同样受 cursor 约束），第一页的 total 与原来一致。
+ * 注意：merge 模式的代表条目仍按每页窗口重算，与旧 offset 行为相同，同一聚类
+ * 可能换代表出现在下一页——聚类跨页稳定性不在本次改动范围。
+ */
+type SortKey = { expr: string; dir: "ASC" | "DESC" };
+const SORT_KEYS: Record<string, SortKey[]> = {
+  score: [
+    { expr: "score", dir: "DESC" },
+    { expr: "COALESCE(published_at, first_seen_at)", dir: "DESC" },
+    { expr: "id", dir: "DESC" },
+  ],
+  newest: [
+    { expr: "COALESCE(published_at, first_seen_at)", dir: "DESC" },
+    { expr: "id", dir: "DESC" },
+  ],
+  oldest: [
+    { expr: "COALESCE(published_at, first_seen_at)", dir: "ASC" },
+    { expr: "id", dir: "ASC" },
+  ],
+  expiring: [
+    { expr: "CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END", dir: "ASC" },
+    { expr: "expires_at", dir: "ASC" },
+    { expr: "score", dir: "DESC" },
+    { expr: "id", dir: "DESC" },
+  ],
+  price_asc: [
+    { expr: "CASE WHEN is_free = 1 THEN 0 WHEN price IS NOT NULL THEN price ELSE 999999 END", dir: "ASC" },
+    { expr: "score", dir: "DESC" },
+    { expr: "id", dir: "DESC" },
+  ],
+};
+
+/** 按排序键逐键比较的 keyset 条件：(k1 op v1) OR (k1 = v1 AND k2 op v2) OR …；等值用 IS ?，NULL 键也能比。 */
+function buildKeysetCondition(keys: SortKey[], values: SqlValue[]): { sql: string; params: SqlValue[] } {
+  const branches: string[] = [];
+  const params: SqlValue[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const terms: string[] = [];
+    for (let j = 0; j < i; j++) {
+      terms.push(`${keys[j]!.expr} IS ?`);
+      params.push(values[j]!);
+    }
+    terms.push(`${keys[i]!.expr} ${keys[i]!.dir === "ASC" ? ">" : "<"} ?`);
+    params.push(values[i]!);
+    branches.push(`(${terms.join(" AND ")})`);
+  }
+  return { sql: `(${branches.join(" OR ")})`, params };
+}
+
+function encodeCursor(values: SqlValue[]): string {
+  return Buffer.from(JSON.stringify(values), "utf8").toString("base64url");
+}
+
+function decodeCursor(raw: string, expected: number): SqlValue[] | null {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (!Array.isArray(parsed) || parsed.length !== expected) return null;
+    if (!parsed.every((v) => v === null || typeof v === "number" || typeof v === "string")) return null;
+    return parsed as SqlValue[];
+  } catch {
+    return null;
+  }
+}
+
+/** 取某行在当前排序下的键值（与 SORT_KEYS 一一对应，供 encodeCursor 用）。 */
+function cursorValuesForRow(row: ItemRow, keys: SortKey[]): SqlValue[] {
+  const published = row.published_at ?? row.first_seen_at;
+  return keys.map((k) => {
+    if (k.expr === "id") return row.id;
+    if (k.expr === "score") return row.score;
+    if (k.expr === "COALESCE(published_at, first_seen_at)") return published;
+    if (k.expr === "expires_at") return row.expires_at;
+    if (k.expr.startsWith("CASE WHEN expires_at")) return row.expires_at === null ? 1 : 0;
+    if (k.expr.startsWith("CASE WHEN is_free")) return row.is_free === 1 ? 0 : (row.price ?? 999999);
+    return null;
+  });
+}
 /**
  * 跨源聚类的唯一入口：「N 个来源」徽标和展开列表必须用同一个候选池。
  * 池子 = 同一 (kind, category) 分组，与当前筛选条件无关：
@@ -1529,6 +1612,12 @@ function takeExternalQuota(key: string, limit: number, windowMs = 60_000): numbe
   return 0;
 }
 
+/** E15：/api/stats 短缓存。key 含查询串 + 访客身份（登录用户的 starred/unread 与屏蔽数因人而异）；无筛选 30 秒，有筛选 10 秒；key 含 dbRevision，写库后即失效。 */
+const statsCache = new Map<string, { at: number; ttl: number; body: unknown }>();
+export function resetStatsCacheForTests(): void {
+  statsCache.clear();
+}
+
 export function registerApi(app: Hono) {
   registerSecurity(app);
   /**
@@ -1634,7 +1723,7 @@ export function registerApi(app: Hono) {
     const timing = feedTimingStart();
     const q = c.req.query();
     const limit = Math.min(Math.max(Math.floor(Number(q.limit ?? 40)), 1), 200);
-    const offset = Math.max(Math.floor(Number(q.offset ?? 0)), 0);
+    let offset = Math.max(Math.floor(Number(q.offset ?? 0)), 0);
     const id = identityOf(c);
     const includeBlocked = q.includeBlocked === "1" && (id.isAdmin || Boolean(id.user));
     const rules = blockRulesFor(id);
@@ -1688,6 +1777,18 @@ export function registerApi(app: Hono) {
     }
 
     const { where, params, subKeywords } = buildItemsQuery(q, rules, includeBlocked, scope);
+    const sortName = SORTS[q.sort ?? "newest"] ? (q.sort ?? "newest") : "newest";
+    const sortKeys = SORT_KEYS[sortName]!;
+    // 键集分页：cursor 优先于 offset。where 里先加 keyset 条件，merge 的代表条目
+    // 子查询会复用同一批过滤条件，代表选择同样只在 cursor 之后取。
+    if (q.cursor) {
+      const cursorValues = decodeCursor(q.cursor, sortKeys.length);
+      if (!cursorValues) return c.json({ error: "cursor 无效，请重新加载第一页" }, 400);
+      const keyset = buildKeysetCondition(sortKeys, cursorValues);
+      where.push(keyset.sql);
+      params.push(...keyset.params);
+      offset = 0;
+    }
     // 同一福利常被十几个源同时报道（Epic 喜加一尤甚），列表默认按 title_key 收敛：
     // 每组只保留最早入库的那条，前端按 dup_count 显示「N 个来源」并可展开。
     // 指定了单源或「我的收藏」时不做跨源合并，避免主记录落在别处导致本源条目被隐藏。
@@ -1778,6 +1879,7 @@ export function registerApi(app: Hono) {
         total: rawTotal,
         limit,
         offset,
+        nextCursor: rows.length >= limit ? encodeCursor(cursorValuesForRow(rows[rows.length - 1]!, sortKeys)) : null,
         items: applyUserStates(
           ordered.map((r) => {
             const hit = includeBlocked ? matchBlockRules(r, rules) : null;
@@ -1826,6 +1928,11 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       total,
       limit,
       offset,
+      // 还有没取完的代表条目（本页切片外），或原始候选已触到 fetchLimit 上限时，都给下一页 cursor
+      nextCursor:
+        page.length > 0 && (representatives.length > offset + limit || candidates.length >= fetchLimit)
+          ? encodeCursor(cursorValuesForRow(page[page.length - 1]!.row, sortKeys))
+          : null,
       items: applyUserStates(
         orderedPage.map(({ row: r, dupCount }) => {
           const hit = includeBlocked ? matchBlockRules(r, rules) : null;
@@ -2645,6 +2752,11 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
      *   - 管理员：全部未软删行（与改动前一致，运维面板要能看到 expired/ignored 的量）。
      */
     const visible = visibleItemsWhere(queryScope, statsRules);
+    // E15 /api/stats 短缓存：键含查询串 + 访客身份 + 可见性口径 + dbRevision（写库后即失效）。
+    // 口径字段必须进键：管理员与游客算出的 totals 不同，混用缓存会串口径。
+    const statsKey = JSON.stringify({ q, user: queryScope.userId, mode: viewer.siteMode, admin: queryScope.adminView, hide: queryScope.hideGlobalState, rev: dbRevision() });
+    const statsHit = statsCache.get(statsKey);
+    if (statsHit && Date.now() - statsHit.at < statsHit.ttl) return c.json(statsHit.body);
     const statsCutoff = new Date(Date.now() - 14 * 86_400_000).toISOString();
     /**
      * 游客个人口径（审查 R2-P1-4 / R8 的剩余部分）：
@@ -2751,7 +2863,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     // 只清 starred / unread 这两个个人口径字段：total/active/expired 等是站点内容量。
     // 自建站未登录且没开登录时必须保持原样：那种形态下 items 这几列就是「本人」的状态。
     const guestStarredHidden = !pubUser && globalStateHidden(viewer);
-    return c.json({
+    const statsBody = {
       totals: {
         total: totals?.total ?? 0,
         active: totals?.active ?? 0,
@@ -2786,7 +2898,14 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         ...guestParams,
       ),
       features: { ai: aiEnabled, push: pushEnabled, pushChannel: config.pushChannel },
-    });
+    };
+    const statsTtl = hasChannelFilter ? 10_000 : 30_000;
+    if (statsCache.size >= 64) {
+      const oldest = statsCache.keys().next().value;
+      if (oldest !== undefined) statsCache.delete(oldest);
+    }
+    statsCache.set(statsKey, { at: Date.now(), ttl: statsTtl, body: statsBody });
+    return c.json(statsBody);
   });
 
   // ---- 推送设置 / 预览 / 记录 ----
