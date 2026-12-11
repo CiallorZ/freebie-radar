@@ -71,6 +71,7 @@ export type Source = {
   last_run_at: string | null;
   last_status: string | null;
   last_error: string | null;
+  consecutive_failures?: number;
   items: number;
   latest_item_at: string | null;
 };
